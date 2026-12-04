@@ -80,6 +80,15 @@ class LatencyController(
         val holdRemainingMs: Long,
         val growsBecauseOfUnderrun: Boolean,
         val errorMs: Double,
+        /**
+         * 控制器**想要**的水位（未受缓冲容量限制前）。
+         *
+         * 与 [targetMs] 的区别：缓冲撑不住时 targetMs 会被压下来，desiredMs 仍是原始诉求。
+         * 缓冲扩容逻辑要用这个值判断"该不该加大缓冲"——用被压过的 targetMs 会永远不扩容。
+         */
+        val desiredMs: Double,
+        /** 这一轮是否因为缓冲容量不足而压低了目标水位。 */
+        val cappedByCapacity: Boolean,
     )
 
     val jitterSampleCount: Int get() = jitterSamples
@@ -163,6 +172,7 @@ class LatencyController(
         bufferMs: Double,
         nowMs: Long,
         fixedTargetMs: Double? = null,
+        capacityWaterMs: Double = Double.MAX_VALUE,
     ): Decision {
         val p99 = percentileUs(0.99) / 1000.0
         val p50 = percentileUs(0.50) / 1000.0
@@ -188,14 +198,21 @@ class LatencyController(
             ratchetMs = max(0.0, ratchetMs - ratchetDecayMsPerSecond * (elapsedMs / 1000.0))
         }
 
-        val desired = (baseline + ratchetMs).coerceIn(minWaterMs, maxWaterMs)
+        val desiredRaw = (baseline + ratchetMs).coerceIn(minWaterMs, maxWaterMs)
+
+        // 缓冲撑不住的水位等于没有：目标再高，回调照样读空。
+        // 6.6 小时实测里目标被棘轮推到 20.3 ms，而缓冲只有 21.3 ms（4 burst 上限），
+        // 只剩 1 ms 余量，于是欠载 8226 次且自我强化（欠载→加水位→更没余量→更多欠载）。
+        // 这里把目标压到缓冲能支撑的上限（留一个 burst 余量）。
+        val ceiling = min(maxWaterMs, capacityWaterMs)
+        val desired = desiredRaw.coerceAtMost(ceiling)
 
         // 涨得快、收得慢（避免在抖动还没兑现时缩回去）
         targetMs = if (desired > targetMs) {
             min(desired, targetMs + growStepMsPerTick)
         } else {
             max(desired, targetMs - shrinkStepMsPerTick)
-        }.coerceIn(minWaterMs, maxWaterMs)
+        }.coerceIn(minWaterMs, ceiling)
 
         // 最小值高于目标 → 排空（ratio > 1）；低于目标 → 补水
         val errorMs = waterMinMs - targetMs
@@ -221,6 +238,8 @@ class LatencyController(
             holdRemainingMs = (holdUntilMs - nowMs).coerceAtLeast(0),
             growsBecauseOfUnderrun = grewByUnderrun,
             errorMs = errorMs,
+            desiredMs = desiredRaw,
+            cappedByCapacity = desiredRaw > ceiling + 0.01,
         )
     }
 }

@@ -325,6 +325,7 @@ object Tr {
         "畸形包" to Triple("畸形包", "不正パケット", "Malformed"),
         "最后一包距今" to Triple("最後一包距今", "最終パケットからの経過", "Since last packet"),
         "发送端重启" to Triple("發送端重啟", "送信側の再起動", "Sender restarts"),
+        "丢包/乱序或发送端重启" to Triple("丟包/亂序或發送端重啟", "欠落・順序入れ替え・送信側再起動", "Loss, reordering, or sender restart"),
         "时间线跳变" to Triple("時間線跳變", "タイムライン跳び", "Timeline jumps"),
         "欠载次数" to Triple("欠載次數", "アンダーラン回数", "Underruns"),
         "欠载补静音" to Triple("欠載補靜音", "アンダーラン無音補填", "Silence on underrun"),

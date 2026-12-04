@@ -78,6 +78,9 @@ class AudioEngineController(
     private var tick = 0
 
     private var targetWaterMs = 30.0
+
+    /** 控制器**想要**的水位（未受缓冲容量限制）。缓冲扩容的判断依据。 */
+    private var desiredWaterMs = 30.0
     private var waterMinMs = 0.0
     private var waterAvgMs = 0.0
     private var waterSessionMinMs = 0.0
@@ -280,7 +283,12 @@ class AudioEngineController(
             bufferMs = stats.bufferMs,
             nowMs = nowMs,
             fixedTargetMs = fixedTarget,
+            capacityWaterMs = sustainableWaterMs(),
         )
+
+        // 缓冲扩容要用"控制器想要的水位"，不能用被容量压过的 targetMs，
+        // 否则一旦触到容量上限就再也不会上报"我想更高"，扩容逻辑永远不触发。
+        desiredWaterMs = decision.desiredMs
 
         activeEngine.setTargetWaterFrames(decision.targetFrames)
         activeEngine.setResampleRatio(decision.ratio)
@@ -364,6 +372,29 @@ class AudioEngineController(
      *    旧逻辑只盯条件 1，于是全程一次都没扩容，10.7 ms 的缓冲配 20 ms 的目标水位，
      *    每隔几秒就欠载一次。欠载本身就是最直接的证据。
      */
+    /**
+     * 当前缓冲能支撑的最大目标水位（留一个 burst 的回调余量）。
+     *
+     * 用帧数自己换算，不用 stats.bufferMs：后者是采样值，扩容那一拍还没刷新，
+     * 会算出偏小的容量，把刚扩上去的水位又压回去。
+     */
+    private fun sustainableWaterMs(): Double {
+        val burst = stats.framesPerBurst
+        if (burst <= 0) {
+            return Double.MAX_VALUE
+        }
+
+        val burstMs = burst * 1000.0 / Protocol.SAMPLE_RATE
+        val bufferFrames = if (stats.bufferSizeFrames > 0) {
+            stats.bufferSizeFrames
+        } else {
+            bufferBursts * burst
+        }
+        val bufferMs = bufferFrames * 1000.0 / Protocol.SAMPLE_RATE
+
+        return BufferSizing.maxSustainableWaterMs(bufferMs, burstMs, MIN_WATER_MS)
+    }
+
     private fun maybeGrowBuffer(activeEngine: NativeAudioEngine, nowMs: Long) {
         if (bufferBursts >= MAX_BUFFER_BURSTS) {
             return
@@ -392,8 +423,10 @@ class AudioEngineController(
         val burstMs = if (burst > 0) burst * 1000.0 / Protocol.SAMPLE_RATE else 0.0
 
         // 一次跳到"够用"的档位，而不是每次 +1（见 BufferSizing 的说明）
+        // 用"想要的水位"而不是被容量压过的目标：容量不足正是要扩容的理由。
+        val wantedWaterMs = maxOf(targetWaterMs, desiredWaterMs)
         val attempt = BufferSizing.nextBursts(
-            targetWaterMs = targetWaterMs,
+            targetWaterMs = wantedWaterMs,
             burstMs = burstMs,
             currentBursts = bufferBursts,
             maxBursts = MAX_BUFFER_BURSTS,
@@ -526,12 +559,11 @@ class AudioEngineController(
             paramWarnings += "拿不到 burst 大小"
         }
 
-        // Oboe 缓冲必须能跨过 PC 端 10 ms 的成批发包间隔，否则会周期性欠载
-        val minBufferMs = 15.0
-        if (stats.bufferMs in 0.01..minBufferMs) {
-            paramWarnings += "Oboe 缓冲仅 ${"%.1f".format(stats.bufferMs)} ms（${stats.bufferSizeFrames} 帧），" +
-                "而目标水位 ${"%.1f".format(targetWaterMs)} ms —— 缓冲小于水位时会周期性欠载，已尝试自动扩容"
-        }
+        // Oboe 缓冲必须能跨过 PC 端 10 ms 的成批发包间隔，否则会周期性欠载。
+        // 注意：这一条**不放进 paramWarnings**——那是启动时的一次性快照，
+        // 缓冲后来会被自动扩容，快照就变成了骗人的旧数字
+        // （实机截图里出现过"缓冲仅 10.7 ms"，而同一屏的上方已经是 21.3 ms）。
+        // 缓冲相关的提示改由 liveBufferWarning() 每帧实时算。
 
         if (stats.bufferSetResult != 0 && stats.bufferSetResult != OBOE_ERROR_UNIMPLEMENTED) {
             paramWarnings += "setBufferSizeInFrames 返回 ${stats.bufferSetResult}，缓冲未能调整"
@@ -544,8 +576,40 @@ class AudioEngineController(
         paramWarnings.forEach { log("参数核对：$it") }
     }
 
-    private fun buildReport(network: NetworkSnapshot): ByteArray {
-        val current = stats
+    /** 给界面用的告警列表：一次性项 + 实时项。 */
+    private fun warningsForUi(): List<String> {
+        val list = paramWarnings.toMutableList()
+        liveBufferWarning()?.let { list += it }
+        return list
+    }
+
+    /**
+     * 缓冲偏小的**实时**提示（每帧重算）。
+     *
+     * 判断依据不是"缓冲 < 15 ms"这种拍脑袋阈值，而是缓冲能不能支撑当前目标水位：
+     * 6.6 小时实测里缓冲 21.3 ms、目标 20.3 ms，差 1 ms，欠载 8226 次。
+     */
+    private fun liveBufferWarning(): String? {
+        if (!stats.running || stats.framesPerBurst <= 0 || stats.bufferSizeFrames <= 0) {
+            return null
+        }
+
+        val burstMs = stats.framesPerBurst * 1000.0 / Protocol.SAMPLE_RATE
+        val bufferMs = stats.bufferSizeFrames * 1000.0 / Protocol.SAMPLE_RATE
+        val capMs = BufferSizing.maxSustainableWaterMs(bufferMs, burstMs, MIN_WATER_MS)
+
+        if (capMs >= desiredWaterMs - 0.5) {
+            return null
+        }
+
+        val atMax = bufferBursts >= MAX_BUFFER_BURSTS
+        return "缓冲 ${"%.1f".format(bufferMs)} ms（${stats.bufferSizeFrames} 帧 / $bufferBursts burst）" +
+            "只够支撑 ${"%.1f".format(capMs)} ms 水位，而控制器想要 ${"%.1f".format(desiredWaterMs)} ms" +
+            if (atMax) "，缓冲已到扩容上限，水位被压住——会周期性欠载" else "，正在扩容"
+    }
+
+
+    private fun buildReport(network: NetworkSnapshot): ByteArray {        val current = stats
         return StatusReport.build(
             reportSeq = reportSeq++,
             framesPlayed = current.framesPlayed,
@@ -598,7 +662,7 @@ class AudioEngineController(
             gain = gainValue,
                 reopenCount = reopenCount,
                 lastReopenReason = lastReopenReason,
-                paramWarnings = paramWarnings.toList(),
+                paramWarnings = warningsForUi(),
                 localAddresses = NetworkInfo.localAddresses(),
                 waterHistory = waterHistory.toList(),
                 beepPromptVisible = beepPromptVisible,
@@ -822,6 +886,13 @@ class AudioEngineController(
         /** Oboe 缓冲起始 burst 数，以及允许上调到的上限 */
         const val START_BUFFER_BURSTS = 2
         const val MAX_BUFFER_BURSTS = 4
+
+        /**
+         * 目标水位的下限（ms）。
+         * 与缓冲容量上限配合使用：容量再小也不能把目标压到这条线以下，
+         * 否则控制器会为了"迁就小缓冲"把水位压到注定欠载的高度。
+         */
+        const val MIN_WATER_MS = 6.0
 
         /** 窗口内新增这么多次欠载就认为缓冲不够（比"回调间隔逼近缓冲"更直接）。 */
         const val UNDERRUNS_TO_GROW = 3L

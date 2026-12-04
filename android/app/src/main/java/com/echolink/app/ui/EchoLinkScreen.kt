@@ -520,7 +520,7 @@ private fun NetworkCard(state: ReceiverState) {
         MetricRow("丢包", "${net.packetsLost}", valueColor = if (net.packetsLost > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface)
         MetricRow("乱序", "${net.packetsOutOfOrder}")
         MetricRow("畸形包", "${net.packetsMalformed}", valueColor = if (net.packetsMalformed > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
-        MetricRow("时间线跳变", "${net.sampleCountJumps}", hint = "发送端重启")
+        MetricRow("时间线跳变", "${net.sampleCountJumps}", hint = "丢包/乱序或发送端重启")
 
         // 成串停顿：WiFi 热点不稳时最直接的证据，抖动直方图看不出来
         MetricRow(

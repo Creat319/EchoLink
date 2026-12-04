@@ -32,4 +32,28 @@ internal object BufferSizing {
         val wanted = kotlin.math.ceil((targetWaterMs + burstMs * 0.5) / burstMs).toInt()
         return wanted.coerceIn(currentBursts + 1, maxBursts)
     }
+
+    /**
+     * 缓冲**能长期支撑**的水位上限。
+     *
+     * 为什么需要这个：6.6 小时实测里欠载 8226 次，而缓冲是 4 burst = 21.3 ms，
+     * 控制器却把目标水位一路推到 20.3 ms —— 只剩 1 ms 余量。
+     * 水位控制器看到欠载就继续加水位，而缓冲到 MAX_BUFFER_BURSTS 就不能再加，
+     * 于是死锁在最差点上，每个回调都在悬崖边。
+     *
+     * 规则：留出**一个 burst** 的回调余量。回调本身以 burst 为单位搬运数据，
+     * 余量小于一个 burst 时，回调迟到一点就会读空。
+     *
+     * @param bufferMs 缓冲总时长
+     * @param burstMs 一个 burst 的时长
+     * @param minWaterMs 水位下限（不能把目标压到比它还低）
+     */
+    fun maxSustainableWaterMs(bufferMs: Double, burstMs: Double, minWaterMs: Double): Double {
+        if (bufferMs <= 0.0) {
+            return minWaterMs
+        }
+
+        val headroom = if (burstMs > 0.0) burstMs else 0.0
+        return (bufferMs - headroom).coerceAtLeast(minWaterMs)
+    }
 }
