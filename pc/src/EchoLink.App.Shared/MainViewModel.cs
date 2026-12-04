@@ -1210,6 +1210,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             AppendLog("启动失败：" + ex.Message);
             UiBridge.Current.ShowWarning("EchoLink", "启动失败：\n\n" + ex.Message);
+
+            // 启动失败常见原因就是设备变了（拔耳机、停用 HDMI）。
+            // 立刻重扫一遍，让界面上的设备列表和真实情况对齐，用户直接重试即可。
+            RefreshDevices();
             return;
         }
 

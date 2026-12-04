@@ -36,6 +36,9 @@ public sealed class RenderEngineInfo
 public sealed class KeepAliveRenderer : IDisposable
 {
     private readonly string? _deviceId;
+
+    /// <summary>设备友好名，只用于错误提示。</summary>
+    private readonly string? _deviceName;
     private readonly bool _preferSmallPeriod;
     private readonly ConcurrentQueue<ToneEvent> _events = new();
     private readonly ManualResetEventSlim _startupDone = new(false);
@@ -47,9 +50,10 @@ public sealed class KeepAliveRenderer : IDisposable
     private byte[] _byteScratch = Array.Empty<byte>();
     private byte[] _silenceScratch = Array.Empty<byte>();
 
-    public KeepAliveRenderer(string? deviceId, bool preferSmallPeriod = true)
+    public KeepAliveRenderer(string? deviceId, bool preferSmallPeriod = true, string? deviceName = null)
     {
         _deviceId = deviceId;
+        _deviceName = deviceName;
         _preferSmallPeriod = preferSmallPeriod;
     }
 
@@ -138,7 +142,7 @@ public sealed class KeepAliveRenderer : IDisposable
         try
         {
             enumerator = Com.CreateDeviceEnumerator();
-            device = Com.OpenRenderDevice(enumerator, _deviceId);
+            device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName, msg => FatalError ??= msg);
 
             bool hasClient3;
             try

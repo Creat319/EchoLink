@@ -163,7 +163,7 @@ public sealed class MicUplinkPlayer : IDisposable, IUplinkSink
         try
         {
             enumerator = Com.CreateDeviceEnumerator();
-            device = Com.OpenRenderDevice(enumerator, _deviceId);
+            device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName);
             DeviceName = _deviceName ?? _deviceId ?? "系统默认输出";
 
             clientRaw = Com.Activate(device, AudioClientFlags.IidIAudioClient);

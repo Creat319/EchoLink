@@ -121,6 +121,10 @@ internal static class AudioClientFlags
         0x80070057 => "E_INVALIDARG",
         0x80004005 => "E_FAIL",
         0x8007007E => "E_MODNOTFOUND",
+        // 端点 ID 解析不到设备：设备被拔出、停用或驱动卸载。用户报过这条错误。
+        0x80070490 => "ERROR_NOT_FOUND（设备已不存在）",
+        0x8007041D => "ERROR_SERVICE_REQUEST_TIMEOUT（Windows Audio 服务无响应）",
+        0x800706BA => "RPC_S_SERVER_UNAVAILABLE（Windows Audio 服务未运行）",
         var other => $"0x{other:X8}",
     };
 

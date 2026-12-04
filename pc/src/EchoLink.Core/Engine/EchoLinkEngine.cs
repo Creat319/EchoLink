@@ -185,7 +185,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         // 所以必须先有这个客户端在，再把环回流的引擎周期带下来。
         if (_options.EnableKeepAlive)
         {
-            _keepAlive = new KeepAliveRenderer(_options.CaptureDeviceId, _options.PreferSmallPeriodKeepAlive);
+            _keepAlive = new KeepAliveRenderer(_options.CaptureDeviceId, _options.PreferSmallPeriodKeepAlive, _options.CaptureDeviceName);
             try
             {
                 _keepAlive.Start();
@@ -198,7 +198,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             }
         }
 
-        _capture = new LoopbackCapture(_options.CaptureDeviceId, _options.CaptureMode, this);
+        _capture = new LoopbackCapture(_options.CaptureDeviceId, _options.CaptureMode, this, _options.CaptureDeviceName);
         _capture.Start();
 
         var info = _capture.EngineInfo ?? throw new InvalidOperationException("环回抓取没有返回引擎信息");
@@ -743,7 +743,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                     try
                     {
                         _capture.Dispose();
-                        _capture = new LoopbackCapture(_options.CaptureDeviceId, _options.CaptureMode, this);
+                        _capture = new LoopbackCapture(_options.CaptureDeviceId, _options.CaptureMode, this, _options.CaptureDeviceName);
                         _capture.Start();
                         _resampler = new StreamingResampler(_capture.EngineInfo!.Format.SampleRate);
                         Log($"环回抓取已重开：{_capture.EngineInfo}");
@@ -770,7 +770,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                 try
                 {
                     _keepAlive.Dispose();
-                    _keepAlive = new KeepAliveRenderer(_options.CaptureDeviceId, _options.PreferSmallPeriodKeepAlive);
+                    _keepAlive = new KeepAliveRenderer(_options.CaptureDeviceId, _options.PreferSmallPeriodKeepAlive, _options.CaptureDeviceName);
                     _keepAlive.Start();
                     Log($"保活流已重开：{_keepAlive.EngineInfo}");
                 }

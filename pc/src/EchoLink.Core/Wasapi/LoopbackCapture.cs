@@ -111,6 +111,9 @@ public sealed class CaptureCounters
 public sealed class LoopbackCapture : IDisposable
 {
     private readonly string? _deviceId;
+
+    /// <summary>设备友好名，只用于错误提示（设备被拔出时告诉用户是哪一个）。</summary>
+    private readonly string? _deviceName;
     private readonly CaptureEngineMode _mode;
     private readonly ILoopbackSink _sink;
     private readonly ManualResetEventSlim _startupDone = new(false);
@@ -118,9 +121,10 @@ public sealed class LoopbackCapture : IDisposable
     private Thread? _thread;
     private volatile bool _stopRequested;
 
-    public LoopbackCapture(string? deviceId, CaptureEngineMode mode, ILoopbackSink sink)
+    public LoopbackCapture(string? deviceId, CaptureEngineMode mode, ILoopbackSink sink, string? deviceName = null)
     {
         _deviceId = deviceId;
+        _deviceName = deviceName;
         _mode = mode;
         _sink = sink;
     }
@@ -190,7 +194,7 @@ public sealed class LoopbackCapture : IDisposable
         try
         {
             enumerator = Com.CreateDeviceEnumerator();
-            device = Com.OpenRenderDevice(enumerator, _deviceId);
+            device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName, msg => _sink.OnLoopbackLog(msg));
             var hrDeviceId = device.GetId(out var deviceId);
             if (hrDeviceId != 0)
             {

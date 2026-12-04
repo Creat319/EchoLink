@@ -137,25 +137,73 @@ internal static class Com
     }
 
     /// <summary>取渲染端点；<paramref name="deviceId"/> 为空时取系统默认输出。</summary>
-    public static IMMDevice OpenRenderDevice(IMMDeviceEnumerator enumerator, string? deviceId)
+    /// <remarks>
+    /// 用户报过错：「打开渲染端点失败: 0x80070490」。
+    /// 0x80070490 = ERROR_NOT_FOUND，表示**这个端点 ID 已经解析不到设备**了——
+    /// 最常见的是上次选中的耳机/HDMI 被拔掉、被停用，或驱动换掉了。
+    ///
+    /// 这种事不该直接把用户挡回去，所以：
+    /// 1. 指定设备找不到 → 自动退回系统默认输出，并把原因写进日志；
+    /// 2. 连默认输出都找不到 → 说明系统里根本没有可用播放设备，给出可操作的提示；
+    /// 3. 错误信息里说明是「哪条路径」失败的，不再只给一个光秃秃的 HRESULT。
+    /// </remarks>
+    public static IMMDevice OpenRenderDevice(
+        IMMDeviceEnumerator enumerator,
+        string? deviceId,
+        string? deviceName = null,
+        Action<string>? log = null)
     {
-        int hr;
-        IMMDevice? device;
-        if (string.IsNullOrWhiteSpace(deviceId))
+        const int ErrorNotFound = unchecked((int)0x80070490);
+
+        if (!string.IsNullOrWhiteSpace(deviceId))
         {
-            hr = enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out device);
-        }
-        else
-        {
-            hr = enumerator.GetDevice(deviceId, out device);
+            var hr = enumerator.GetDevice(deviceId, out var device);
+            if (hr == 0 && device is not null)
+            {
+                return device;
+            }
+
+            var label = string.IsNullOrWhiteSpace(deviceName) ? "指定的输出设备" : $"输出设备「{deviceName}」";
+
+            if (hr == ErrorNotFound)
+            {
+                // 设备没了，退回系统默认，别让用户卡在启动失败上
+                var hrDefault = enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out device);
+                if (hrDefault == 0 && device is not null)
+                {
+                    log?.Invoke($"{label}已不存在（可能被拔出、停用或驱动被卸载），已自动改用系统默认输出");
+                    return device;
+                }
+
+                if (hrDefault == ErrorNotFound)
+                {
+                    throw new WasapiException(
+                        $"{label}已不存在，且系统里也没有可用的默认播放设备。" +
+                        "请到「声音设置」确认至少有一个输出设备处于启用状态",
+                        hr);
+                }
+
+                throw new WasapiException($"{label}已不存在，改用系统默认输出也失败", hrDefault);
+            }
+
+            throw new WasapiException($"打开{label}失败", hr);
         }
 
-        if (hr != 0 || device is null)
+        var hrDef = enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out var defaultDevice);
+        if (hrDef == 0 && defaultDevice is not null)
         {
-            throw new WasapiException($"打开渲染端点失败: {AudioClientFlags.FormatHResult(hr)}", hr);
+            return defaultDevice;
         }
 
-        return device;
+        if (hrDef == ErrorNotFound)
+        {
+            throw new WasapiException(
+                "系统里没有找到可用的播放设备。" +
+                "请到「声音设置」确认输出设备没有被全部停用、HDMI/耳机线已接好",
+                hrDef);
+        }
+
+        throw new WasapiException("打开系统默认输出失败", hrDef);
     }
 
     public static object Activate(IMMDevice device, Guid iid)
@@ -163,7 +211,8 @@ internal static class Com
         var hr = device.Activate(ref iid, AudioClientFlags.ClsCtxAll, IntPtr.Zero, out var activated);
         if (hr != 0 || activated is null)
         {
-            throw new WasapiException($"Activate 失败: {AudioClientFlags.FormatHResult(hr)}", hr);
+            // 错误码由 WasapiException 统一追加，这里不再重复拼一遍
+            throw new WasapiException("激活音频接口失败（设备可能已被禁用或驱动异常）", hr);
         }
 
         return activated;
