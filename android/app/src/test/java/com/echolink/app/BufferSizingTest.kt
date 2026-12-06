@@ -50,45 +50,37 @@ class BufferSizingTest {
     }
 
     /**
-     * 可支撑水位 = 缓冲 − 一个 burst。
+     * 水位上限来自**环形缓冲**容量，不是 Oboe 设备缓冲。
      *
-     * 这条来自 6.6 小时实测：缓冲 4 burst = 21.33 ms，控制器把目标水位推到 20.33 ms，
-     * 余量只剩 1 ms，于是欠载 8226 次且自我强化。留一个 burst 的余量后上限是 16 ms。
+     * 这条是 v0.7.1 的错误教训：当时写成「水位上限 = Oboe 缓冲 − 一个 burst」，
+     * 于是 8 ms 的 Oboe 缓冲把用户手动设的 45 ms 目标压成 6 ms，
+     * 制造出「积压丢帧 ↔ 读端饥饿」的振荡和持续电流声。
+     *
+     * 环形缓冲是 16384 帧（341 ms），减去积压保护预留的 4 个 burst 才是真上限。
      */
     @Test
-    fun sustainableWaterLeavesOneBurstOfHeadroom() {
-        val bufferMs = 4 * burstMs            // 21.33
-        val cap = BufferSizing.maxSustainableWaterMs(bufferMs, burstMs, minWaterMs = 6.0)
-        assertEquals(16.0, cap, 0.01)
+    fun waterCapComesFromRingCapacityNotOboeBuffer() {
+        val ringFrames = 16384              // StereoRing::kCapacityFrames
+        val burstFrames = 96                // 该平板：384 帧 / 4 burst = 96 帧/burst
+
+        val cap = BufferSizing.maxWaterForRing(ringFrames, burstFrames, 48000, minWaterMs = 6.0)
+        // 341.33 − 4×2.0 = 333.33
+        assertEquals(333.33, cap, 0.1)
+
+        // 关键断言：用户设的 45 ms 必须不被压制
+        assertEquals(true, 45.0 < cap)
     }
 
     @Test
-    fun sustainableWaterNeverDropsBelowMinimum() {
-        // 2 burst(10.67) − 5.33 = 5.33，低于下限 6 → 取下限
-        val cap = BufferSizing.maxSustainableWaterMs(2 * burstMs, burstMs, minWaterMs = 6.0)
+    fun waterCapNeverDropsBelowMinimum() {
+        // 环形缓冲小到离谱时也不能把上限压到下限以下
+        val cap = BufferSizing.maxWaterForRing(ringCapacityFrames = 480, burstFrames = 480, sampleRate = 48000, minWaterMs = 6.0)
         assertEquals(6.0, cap, 0.01)
-
-        // 只有 1 个 burst 时余量为 0，也不该返回负数
-        val tiny = BufferSizing.maxSustainableWaterMs(burstMs, burstMs, minWaterMs = 6.0)
-        assertEquals(6.0, tiny, 0.01)
     }
 
     @Test
-    fun sustainableWaterHandlesUnknownBuffer() {
-        // 拿不到缓冲信息时不能把水位压死
-        assertEquals(6.0, BufferSizing.maxSustainableWaterMs(0.0, burstMs, 6.0), 0.01)
-        assertEquals(6.0, BufferSizing.maxSustainableWaterMs(-1.0, burstMs, 6.0), 0.01)
-    }
-
-    /**
-     * 回归：旧行为下"目标水位 20.3、缓冲 21.3"是允许的，这正是实测里的死锁点。
-     * 现在容量上限必须把它压下来。
-     */
-    @Test
-    fun capacityCapWouldHavePreventedTheObservedStall() {
-        val bufferMs = 4 * burstMs
-        val cap = BufferSizing.maxSustainableWaterMs(bufferMs, burstMs, 6.0)
-        // 实测目标 20.33 ms > 上限 16 ms，所以旧逻辑给出的水位本就不该被采纳
-        assertEquals(true, 20.33 > cap)
+    fun waterCapHandlesUnknownRing() {
+        // 拿不到容量信息时不能把水位压死
+        assertEquals(Double.MAX_VALUE, BufferSizing.maxWaterForRing(0, 96, 48000, 6.0), 0.01)
     }
 }

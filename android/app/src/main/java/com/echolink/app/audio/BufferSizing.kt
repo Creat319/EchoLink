@@ -34,26 +34,24 @@ internal object BufferSizing {
     }
 
     /**
-     * 缓冲**能长期支撑**的水位上限。
+     * 环形缓冲能容纳的水位上限（毫秒）。
      *
-     * 为什么需要这个：6.6 小时实测里欠载 8226 次，而缓冲是 4 burst = 21.3 ms，
-     * 控制器却把目标水位一路推到 20.3 ms —— 只剩 1 ms 余量。
-     * 水位控制器看到欠载就继续加水位，而缓冲到 MAX_BUFFER_BURSTS 就不能再加，
-     * 于是死锁在最差点上，每个回调都在悬崖边。
+     * ⚠️ 历史教训：v0.7.1 曾经写成「水位上限 = **Oboe 缓冲** − 一个 burst」，
+     * 那是**概念性错误**。水位（water）指的是应用侧环形缓冲的填充量
+     * （`StereoRing`，16384 帧 ≈ 341 ms），而 Oboe 缓冲是设备侧的另一层
+     * （该平板只有 8 ms）。拿 8 ms 去限制 341 ms 的容器，直接把用户手动设的
+     * 45 ms 目标压成 6 ms，制造出「丢帧 ↔ 饥饿」的振荡和持续电流声。
      *
-     * 规则：留出**一个 burst** 的回调余量。回调本身以 burst 为单位搬运数据，
-     * 余量小于一个 burst 时，回调迟到一点就会读空。
-     *
-     * @param bufferMs 缓冲总时长
-     * @param burstMs 一个 burst 的时长
-     * @param minWaterMs 水位下限（不能把目标压到比它还低）
+     * 正确的约束来自环形缓冲自身容量。还要给积压保护留空间：
+     * 丢帧阈值是 `target + 3 burst`，所以上限要再留出 4 个 burst。
      */
-    fun maxSustainableWaterMs(bufferMs: Double, burstMs: Double, minWaterMs: Double): Double {
-        if (bufferMs <= 0.0) {
-            return minWaterMs
+    fun maxWaterForRing(ringCapacityFrames: Int, burstFrames: Int, sampleRate: Int, minWaterMs: Double): Double {
+        if (ringCapacityFrames <= 0 || sampleRate <= 0) {
+            return Double.MAX_VALUE
         }
 
-        val headroom = if (burstMs > 0.0) burstMs else 0.0
-        return (bufferMs - headroom).coerceAtLeast(minWaterMs)
+        val capacityMs = ringCapacityFrames * 1000.0 / sampleRate
+        val reserveMs = if (burstFrames > 0) 4.0 * burstFrames * 1000.0 / sampleRate else 0.0
+        return (capacityMs - reserveMs).coerceAtLeast(minWaterMs)
     }
 }

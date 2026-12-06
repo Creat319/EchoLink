@@ -373,26 +373,20 @@ class AudioEngineController(
      *    每隔几秒就欠载一次。欠载本身就是最直接的证据。
      */
     /**
-     * 当前缓冲能支撑的最大目标水位（留一个 burst 的回调余量）。
+     * 当前**环形缓冲**能容纳的最大目标水位。
      *
-     * 用帧数自己换算，不用 stats.bufferMs：后者是采样值，扩容那一拍还没刷新，
-     * 会算出偏小的容量，把刚扩上去的水位又压回去。
+     * 注意这里用的是 `ringCapacityFrames`（本平板上 341 ms），
+     * **不是** `bufferSizeFrames`（Oboe 设备缓冲，只有 8 ms）。
+     * v0.7.1 曾经拿后者当上限，把用户手动设的 45 ms 压成 6 ms，
+     * 导致持续欠载与电流声 —— 两者是不同的缓冲，不能混用。
      */
     private fun sustainableWaterMs(): Double {
-        val burst = stats.framesPerBurst
-        if (burst <= 0) {
-            return Double.MAX_VALUE
-        }
-
-        val burstMs = burst * 1000.0 / Protocol.SAMPLE_RATE
-        val bufferFrames = if (stats.bufferSizeFrames > 0) {
-            stats.bufferSizeFrames
-        } else {
-            bufferBursts * burst
-        }
-        val bufferMs = bufferFrames * 1000.0 / Protocol.SAMPLE_RATE
-
-        return BufferSizing.maxSustainableWaterMs(bufferMs, burstMs, MIN_WATER_MS)
+        return BufferSizing.maxWaterForRing(
+            ringCapacityFrames = stats.ringCapacityFrames,
+            burstFrames = stats.framesPerBurst,
+            sampleRate = Protocol.SAMPLE_RATE,
+            minWaterMs = MIN_WATER_MS,
+        )
     }
 
     private fun maybeGrowBuffer(activeEngine: NativeAudioEngine, nowMs: Long) {
@@ -584,28 +578,24 @@ class AudioEngineController(
     }
 
     /**
-     * 缓冲偏小的**实时**提示（每帧重算）。
+     * 水位相关的**实时**提示。
      *
-     * 判断依据不是"缓冲 < 15 ms"这种拍脑袋阈值，而是缓冲能不能支撑当前目标水位：
-     * 6.6 小时实测里缓冲 21.3 ms、目标 20.3 ms，差 1 ms，欠载 8226 次。
+     * 只在「目标水位超出环形缓冲容量」这种真问题时才提示。
+     * 不再拿 Oboe 设备缓冲去比水位 —— 两者是不同的缓冲，
+     * 那样比出来的"缓冲只够支撑 X ms 水位"是错误结论（v0.7.1 的教训）。
      */
     private fun liveBufferWarning(): String? {
-        if (!stats.running || stats.framesPerBurst <= 0 || stats.bufferSizeFrames <= 0) {
+        if (!stats.running || stats.ringCapacityFrames <= 0) {
             return null
         }
 
-        val burstMs = stats.framesPerBurst * 1000.0 / Protocol.SAMPLE_RATE
-        val bufferMs = stats.bufferSizeFrames * 1000.0 / Protocol.SAMPLE_RATE
-        val capMs = BufferSizing.maxSustainableWaterMs(bufferMs, burstMs, MIN_WATER_MS)
-
-        if (capMs >= desiredWaterMs - 0.5) {
+        val capacityMs = stats.ringCapacityFrames * 1000.0 / Protocol.SAMPLE_RATE
+        if (desiredWaterMs <= capacityMs - 10.0) {
             return null
         }
 
-        val atMax = bufferBursts >= MAX_BUFFER_BURSTS
-        return "缓冲 ${"%.1f".format(bufferMs)} ms（${stats.bufferSizeFrames} 帧 / $bufferBursts burst）" +
-            "只够支撑 ${"%.1f".format(capMs)} ms 水位，而控制器想要 ${"%.1f".format(desiredWaterMs)} ms" +
-            if (atMax) "，缓冲已到扩容上限，水位被压住——会周期性欠载" else "，正在扩容"
+        return "目标水位 ${"%.1f".format(desiredWaterMs)} ms 接近环形缓冲上限 " +
+            "${"%.1f".format(capacityMs)} ms —— 请调低目标水位"
     }
 
 
