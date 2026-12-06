@@ -39,6 +39,27 @@ public sealed class KeepAliveRenderer : IDisposable
 
     /// <summary>设备友好名，只用于错误提示。</summary>
     private readonly string? _deviceName;
+
+    /// <summary>
+    /// 非致命的告警（例如"指定设备已不存在，已改用默认输出"）。
+    ///
+    /// 不能塞进 <see cref="FatalError"/>：那个字段一旦非空，
+    /// Start() 会把整条流判为启动失败并抛 E_FAIL ——
+    /// 回退明明成功了却报错，比不回退更糟。
+    /// </summary>
+    private readonly ConcurrentQueue<string> _warnings = new();
+
+    /// <summary>取走并清空累计的告警，由调用方写进日志。</summary>
+    public IReadOnlyList<string> DrainWarnings()
+    {
+        var list = new List<string>();
+        while (_warnings.TryDequeue(out var message))
+        {
+            list.Add(message);
+        }
+
+        return list;
+    }
     private readonly bool _preferSmallPeriod;
     private readonly ConcurrentQueue<ToneEvent> _events = new();
     private readonly ManualResetEventSlim _startupDone = new(false);
@@ -142,7 +163,7 @@ public sealed class KeepAliveRenderer : IDisposable
         try
         {
             enumerator = Com.CreateDeviceEnumerator();
-            device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName, msg => FatalError ??= msg);
+            device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName, msg => _warnings.Enqueue(msg));
 
             bool hasClient3;
             try

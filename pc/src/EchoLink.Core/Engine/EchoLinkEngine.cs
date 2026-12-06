@@ -189,6 +189,14 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             try
             {
                 _keepAlive.Start();
+
+                // 非致命告警（设备被拔出后回退到默认输出等）单独写日志，
+                // 不要混进 FatalError——那会让 Start() 把成功的启动判成失败
+                foreach (var warning in _keepAlive.DrainWarnings())
+                {
+                    Log(warning);
+                }
+
                 Log($"保活流已启动：{_keepAlive.EngineInfo}");
             }
             catch (Exception ex)
@@ -772,6 +780,11 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                     _keepAlive.Dispose();
                     _keepAlive = new KeepAliveRenderer(_options.CaptureDeviceId, _options.PreferSmallPeriodKeepAlive, _options.CaptureDeviceName);
                     _keepAlive.Start();
+                    foreach (var warning in _keepAlive.DrainWarnings())
+                    {
+                        Log(warning);
+                    }
+
                     Log($"保活流已重开：{_keepAlive.EngineInfo}");
                 }
                 catch (Exception ex)

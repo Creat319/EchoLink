@@ -18,6 +18,18 @@ public sealed class StreamingResampler
 {
     private const int Taps = 24;
     private const int Phases = 256;
+
+    /// <summary>
+    /// 表里存 <see cref="Phases"/>+1 行：第 0..255 行对应 frac=0..255/256，
+    /// 第 256 行专供 **frac→1.0** 的插值端点。
+    ///
+    /// 只用 256 行、按 `(i+1) % 256` 取下一行是个 bug（2026-12 修）：
+    /// frac=0.9997 时会拿 frac=0 的滤波器去当 frac=1.0 用，而二者相差**一个抽头**，
+    /// 结果是一个严重错误的样本。由于每批帧数固定，这个错误位置每批都落在同一处，
+    /// 实测在 44.1k→48k、每块 10 ms 时表现为**每 10 ms 一次、幅度 0.27 的跳变**，
+    /// 听感就是持续的"刺啦/沙沙"。
+    /// </summary>
+    private const int TableRows = Phases + 1;
     private const double KaiserBeta = 7.0;
 
     private readonly int _inRate;
@@ -89,8 +101,9 @@ public sealed class StreamingResampler
             var phasePosition = frac * Phases;
             var phaseIndex = (int)phasePosition;
             var alpha = (float)(phasePosition - phaseIndex);
-            var row0 = (phaseIndex % Phases) * Taps;
-            var row1 = ((phaseIndex + 1) % Phases) * Taps;
+            // 不再对 row1 取模：phaseIndex 最大 255，加一正好落在第 256 行（frac=1.0）
+            var row0 = phaseIndex * Taps;
+            var row1 = (phaseIndex + 1) * Taps;
 
             float left = 0f;
             float right = 0f;
@@ -156,10 +169,12 @@ public sealed class StreamingResampler
 
     private static float[] BuildTable(int inputRate, int outputRate)
     {
-        var table = new float[Phases * Taps];
+        var table = new float[TableRows * Taps];
         var cutoff = Math.Min(1.0, (double)outputRate / inputRate) * 0.97;
 
-        for (var phase = 0; phase < Phases; phase++)
+        // phase 取到 Phases（含）：最后一行是 frac=1.0，作为插值端点，
+        // 避免"frac→1 时回绕到 frac=0"的抽头错位
+        for (var phase = 0; phase < TableRows; phase++)
         {
             var frac = (double)phase / Phases;
             var sum = 0.0;
