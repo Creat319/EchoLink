@@ -211,6 +211,13 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
         var info = _capture.EngineInfo ?? throw new InvalidOperationException("环回抓取没有返回引擎信息");
         _resampler = new StreamingResampler(info.Format.SampleRate);
+
+        // 明确记录"是否经过重采样"：排查爆音时这是第一个要看的分叉点。
+        // 设备是 48 kHz 就走直通，重采样器完全不参与；不是 48 kHz 才走多相重采样。
+        // （v0.7.3 修的相位表回绕 bug 只在后一种情况下出现）
+        Log(info.Format.SampleRate == PacketFormat.SampleRate
+            ? $"采样率一致（{info.Format.SampleRate} Hz），音频直通，不经过重采样"
+            : $"重采样已启用：{info.Format.SampleRate} Hz → {PacketFormat.SampleRate} Hz");
         // 时间戳用**真实发送时刻**（QPC 微秒），不再是 sampleCount 推导出的名义时间。
         // 名义时间戳是 sampleCount 的函数，信息冗余；换成发送时刻后，接收端做差分会自然消掉
         // PC 侧的成批投递延迟，只留下链路与调度抖动，才能区分“PC 卡了”和“网络卡了”。

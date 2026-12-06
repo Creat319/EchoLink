@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using EchoLink.Core.Audio;
 using Xunit;
@@ -127,5 +127,114 @@ public sealed class StreamingResamplerTests
         // 修复前 44.1k 只有 39 dB、峰值误差 0.14
         Assert.True(snr >= 70, $"{inRate}Hz：SNR 只有 {snr:F1} dB，低于 70 dB");
         Assert.True(peak <= 0.01, $"{inRate}Hz：峰值误差 {peak:F5} 过大");
+    }
+
+    /// <summary>
+    /// 分块大小不应影响输出。
+    ///
+    /// 这是重采样器最容易出问题的地方：历史缓冲、相位累加器、批边界补零，
+    /// 任一处处理不当都会让"同样的信号、不同的块大小"产出不同结果，
+    /// 而真实抓取的块大小并不固定（设备周期变了、流重开了都会变）。
+    /// </summary>
+    [Theory]
+    [InlineData(44100)]
+    [InlineData(32000)]
+    [InlineData(96000)]
+    public void ChunkSizeDoesNotChangeOutput(int inRate)
+    {
+        var reference = RunChunked(inRate, inRate, inRate);
+        foreach (var chunk in new[] { 1, 7, 128, 441, 1000 })
+        {
+            var actual = RunChunked(inRate, chunk, inRate);
+            var common = Math.Min(actual.Length, reference.Length);
+
+            // 输出帧数允许差 1 帧（末尾凑不满一个窗口时），样本本身必须一致
+            Assert.True(
+                Math.Abs(actual.Length - reference.Length) <= 2,
+                $"{inRate}Hz 块={chunk}：输出帧数 {actual.Length / 2} 与参考 {reference.Length / 2} 相差过多");
+
+            for (var i = 0; i < common; i++)
+            {
+                Assert.True(
+                    Math.Abs(actual[i] - reference[i]) < 1e-5f,
+                    $"{inRate}Hz 块={chunk}：第 {i} 个样本与参考差 {Math.Abs(actual[i] - reference[i]):E3}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// 直流输入必须产出平坦的直流输出。
+    ///
+    /// 相位表每一行都做了直流增益归一（和为 1）。如果某一行没归一，
+    /// 输出就会随相位周期性起伏 —— 听感是按相位频率的幅度调制（嗡鸣）。
+    /// </summary>
+    [Theory]
+    [InlineData(44100)]
+    [InlineData(96000)]
+    public void DcInputProducesFlatOutput(int inRate)
+    {
+        const int Chunk = 441;
+        var resampler = new StreamingResampler(inRate, 48000, 2);
+        var input = new float[Chunk * 2];
+        var output = new float[Chunk * 4];
+
+        for (var i = 0; i < Chunk; i++)
+        {
+            input[i * 2] = 0.5f;
+            input[i * 2 + 1] = 0.5f;
+        }
+
+        double min = double.MaxValue, max = double.MinValue;
+        // 先跑几批让历史填满，再统计
+        for (var block = 0; block < 40; block++)
+        {
+            var n = resampler.Process(input, Chunk, output);
+            if (block < 5)
+            {
+                continue;
+            }
+
+            for (var i = 0; i < n; i++)
+            {
+                var v = output[i * 2];
+                if (v < min) min = v;
+                if (v > max) max = v;
+            }
+        }
+
+        Assert.True(max - min < 1e-4, $"{inRate}Hz：直流输出起伏 {max - min:E3} 过大（min={min:F6}, max={max:F6}）");
+        Assert.True(Math.Abs(max - 0.5) < 1e-3, $"{inRate}Hz：直流增益异常，输出 {max:F6}，期望 0.5");
+    }
+
+    private static float[] RunChunked(int inRate, int chunk, int totalFrames)
+    {
+        var resampler = new StreamingResampler(inRate, 48000, 2);
+        var input = new float[chunk * 2];
+        var output = new float[(chunk * 8 + 64) * 2];
+        var all = new List<float>();
+
+        var pos = 0;
+        while (pos < totalFrames)
+        {
+            var n = Math.Min(chunk, totalFrames - pos);
+            for (var i = 0; i < n; i++)
+            {
+                var t = (double)(pos + i);
+                var v = (float)((0.5 * Math.Sin(2 * Math.PI * 1000 * t / inRate))
+                              + (0.3 * Math.Sin(2 * Math.PI * 17000 * t / inRate)));
+                input[i * 2] = v;
+                input[i * 2 + 1] = v;
+            }
+
+            var produced = resampler.Process(input.AsSpan(0, n * 2), n, output);
+            for (var i = 0; i < produced * 2; i++)
+            {
+                all.Add(output[i]);
+            }
+
+            pos += n;
+        }
+
+        return all.ToArray();
     }
 }

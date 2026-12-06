@@ -98,8 +98,17 @@ public sealed class StreamingResampler
             }
 
             var frac = _position - Math.Floor(_position);
+
+            // 防御性钳位：数学上 frac ∈ [0,1) 且 phaseIndex ≤ Phases-1，
+            // 但 resampler 跑在实时线程上，一旦越界就是读脏内存（听感是随机爆音），
+            // 这行钳位的成本可以忽略。
             var phasePosition = frac * Phases;
             var phaseIndex = (int)phasePosition;
+            if (phaseIndex >= Phases)
+            {
+                phaseIndex = Phases - 1;
+            }
+
             var alpha = (float)(phasePosition - phaseIndex);
             // 不再对 row1 取模：phaseIndex 最大 255，加一正好落在第 256 行（frac=1.0）
             var row0 = phaseIndex * Taps;
