@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using EchoLink.Core.Audio;
@@ -78,13 +79,61 @@ public sealed class EchoLinkSnapshot
 /// </summary>
 public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 {
+    /// <summary>不可变的链路状态快照，整体替换以保证状态与描述一致。</summary>
+    private sealed record LinkStatus(EchoLinkLinkState State, string Description)
+    {
+        public static readonly LinkStatus Initial = new(EchoLinkLinkState.Idle, "未启动");
+    }
+
+    private static double ReadDoubleBits(ref long bits) => BitConverter.Int64BitsToDouble(Interlocked.Read(ref bits));
+
+    private static void WriteDoubleBits(ref long bits, double value)
+        => Interlocked.Exchange(ref bits, BitConverter.DoubleToInt64Bits(value));
+
+    /// <summary>把 value 并入「最大值」槽（值恒为非负，可以直接比大小）。</summary>
+    private static void MergeMax(ref long bits, double value)
+    {
+        if (double.IsNaN(value) || value <= 0)
+        {
+            return;
+        }
+
+        var candidate = BitConverter.DoubleToInt64Bits(value);
+        while (true)
+        {
+            var current = Interlocked.Read(ref bits);
+            if (value <= BitConverter.Int64BitsToDouble(current))
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref bits, candidate, current) == current)
+            {
+                return;
+            }
+        }
+    }
+
     private readonly EchoLinkOptions _options;
     private readonly Stopwatch _clock = new();
     private double _lastSendMs;
     private double _maxSendIntervalMs;
     private long _sendStalls;
-    private readonly List<string> _log = new();
+    /// <summary>
+    /// 内存日志：固定容量环形缓冲。
+    /// 旧实现用 List 加 RemoveRange(0, 100)，每次裁剪都要搬移 300 个元素；
+    /// 环形缓冲没有搬移，容量也稳定在 500 行。
+    /// </summary>
+    private const int LogCapacity = 500;
+
+    private readonly string[] _logRing = new string[LogCapacity];
     private readonly object _logLock = new();
+    private int _logHead;
+    private int _logCount;
+
+    /// <summary>落盘日志的队列与写线程（热路径只入队，不碰磁盘）。</summary>
+    private BlockingCollection<string>? _logFileQueue;
+    private Thread? _logFileThread;
 
     private UdpAudioTransport? _transport;
     private LoopbackCapture? _capture;
@@ -105,14 +154,34 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
     private long _framesCaptured;
     private long _silentCallbacks;
     private long _dspOverruns;
-    private double _peakHold;
-    private double _rmsInstant;
+
+    /// <summary>
+    /// 最近一秒内的峰值 / RMS（读后用 Interlocked 取走并归零）。
+    ///
+    /// 用 long 存 double 的位：double 字段没有 volatile 语义，
+    /// 而抓取线程写、监控线程读写，原先是 `_peakHold *= 0.75` 这种跨线程读-改-写，
+    /// 会和抓取线程的更新互相覆盖（电平表偶发跳变）。
+    /// 现在抓取线程只做「最大值合并」，衰减完全由监控线程在自己的副本上算。
+    /// </summary>
+    private long _peakLatestBits;
+    private long _rmsLatestBits;
+
+    /// <summary>监控线程持有的显示值（衰减在此进行，不与抓取线程共享）。</summary>
+    private double _peakDisplay;
+    private double _rmsDisplay;
+
     private long _lastSentPackets;
-    private double _packetsPerSecond;
+
+    /// <summary>每秒包数（监控线程写、UI 读）。用位存储保证 64 位读写原子。</summary>
+    private long _packetsPerSecondBits;
+
     private volatile string? _lastError;
 
-    private EchoLinkLinkState _linkState = EchoLinkLinkState.Idle;
-    private string _linkDescription = "未启动";
+    /// <summary>
+    /// 链路状态与描述必须**一起**更新。
+    /// 分成两个字段时，UI 可能读到「新的状态 + 旧的描述」，出现自相矛盾的界面。
+    /// </summary>
+    private LinkStatus _status = LinkStatus.Initial;
     private PhoneReport? _phoneReport;
     private long _phoneReportTimestamp;
 
@@ -132,6 +201,14 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
     public event Action<string>? LogEmitted;
 
+    /// <summary>整体替换链路状态，保证 UI 读到的状态与描述是同一时刻的。</summary>
+    private void SetStatus(EchoLinkLinkState state, string description)
+    {
+        Volatile.Write(ref _status, new LinkStatus(state, description));
+    }
+
+    private EchoLinkLinkState CurrentLinkState => Volatile.Read(ref _status).State;
+
     public event Action<PhoneReport>? PhoneReportReceived;
 
     public bool IsRunning => _capture is not null && _monitorThread is { IsAlive: true };
@@ -147,12 +224,18 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
         _stop = false;
         _lastError = null;
+        StartLogFile();
+        Log($"引擎启动 | 版本 {typeof(EchoLinkEngine).Assembly.GetName().Version} | " +
+            $"系统 {Environment.OSVersion.Version} | 设备「{_options.CaptureDeviceName}」| " +
+            $"端口 {_options.AudioPort}→{_options.ReportPort}");
         _clock.Restart();
         _framesCaptured = 0;
         _silentCallbacks = 0;
-        _peakHold = 0;
-        _linkState = EchoLinkLinkState.Starting;
-        _linkDescription = "正在打开音频端点…";
+        _peakDisplay = 0;
+        _rmsDisplay = 0;
+        WriteDoubleBits(ref _peakLatestBits, 0);
+        WriteDoubleBits(ref _rmsLatestBits, 0);
+        SetStatus(EchoLinkLinkState.Starting, "正在打开音频端点…");
 
         _transport = new UdpAudioTransport(_options.ReportPort);
         _transport.ReportReceived += OnReportReceived;
@@ -228,8 +311,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             StartWavDump(_options.WavDumpPath!);
         }
 
-        _linkState = EchoLinkLinkState.StreamingAwaitingReport;
-        _linkDescription = "已开始发送，等待手机回报…";
+        SetStatus(EchoLinkLinkState.StreamingAwaitingReport, "已开始发送，等待手机回报…");
 
         _linkThread = new Thread(LinkThread) { IsBackground = true, Name = "EchoLink-Link" };
         _linkThread.Start();
@@ -272,9 +354,9 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
         StopWavDump();
 
-        _linkState = EchoLinkLinkState.Stopped;
-        _linkDescription = "已停止";
+        SetStatus(EchoLinkLinkState.Stopped, "已停止");
         Log("引擎已停止");
+        StopLogFile();
     }
 
     public void PlayTestTone()
@@ -343,11 +425,12 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         var counters = capture?.Counters;
         var report = _phoneReport;
         var reportTicks = Interlocked.Read(ref _phoneReportTimestamp);
+        var status = Volatile.Read(ref _status);
 
         return new EchoLinkSnapshot
         {
-            LinkState = _linkState,
-            LinkDescription = _linkDescription,
+            LinkState = status.State,
+            LinkDescription = status.Description,
             Target = transport?.Remote?.ToString() ?? "-",
             DeviceName = _options.CaptureDeviceName,
             CaptureFormat = info?.Format.ToString() ?? "-",
@@ -366,12 +449,12 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             PacketsSent = transport?.PacketsSent ?? 0,
             MaxSendIntervalMs = _maxSendIntervalMs,
             SendStalls = Interlocked.Read(ref _sendStalls),
-            PacketsPerSecond = _packetsPerSecond,
+            PacketsPerSecond = ReadDoubleBits(ref _packetsPerSecondBits),
             SendErrors = transport?.SendErrors ?? 0,
             SilentCallbacks = Interlocked.Read(ref _silentCallbacks),
             Discontinuities = counters?.Discontinuities ?? 0,
-            PeakLevel = _peakHold,
-            RmsLevel = _rmsInstant,
+            PeakLevel = _peakDisplay,
+            RmsLevel = _rmsDisplay,
             LastError = _lastError,
             Candidates = _candidates.Select(c => c.ToString()).ToList(),
             Phone = report,
@@ -402,9 +485,22 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             }
 
             var format = _capture?.EngineInfo?.Format;
-            if (format is null || _resampler is null || _packetizer is null)
+            var packetizer = _packetizer;
+            if (format is null || packetizer is null)
             {
                 return;
+            }
+
+            // 自愈：监控线程可能刚把抓取器换成了另一台设备（采样率不同），
+            // 而新抓取器的回调在重采样器发布之前就已经开始跑了。
+            // 这里按「格式 vs 重采样器采样率」对账，而不是依赖发布时序 ——
+            // 那个时序在重开路径上无法保证（Start() 一返回回调就可能已经在跑）。
+            var resampler = Volatile.Read(ref _resampler);
+            if (resampler is null || resampler.InputSampleRate != format.SampleRate)
+            {
+                resampler = new StreamingResampler(format.SampleRate);
+                Volatile.Write(ref _resampler, resampler);
+                Log($"重采样器按新格式重建：{format.SampleRate} Hz → {PacketFormat.SampleRate} Hz");
             }
 
             EnsureScratch(frames);
@@ -416,7 +512,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                 return;
             }
 
-            var resampled = _resampler.Process(_stereoScratch, converted, _resampledScratch);
+            var resampled = resampler.Process(_stereoScratch, converted, _resampledScratch);
             if (resampled <= 0)
             {
                 return;
@@ -440,22 +536,20 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                 sumSquares += (double)value * value;
             }
 
-            if (peak > _peakHold)
-            {
-                _peakHold = peak;
-            }
-
-            _rmsInstant = Math.Sqrt(sumSquares / Math.Max(1, length));
+            // 电平只做「合并最大值」，衰减交给监控线程在它自己的副本上算。
+            // 直接在共享字段上比较并赋值会和监控线程的 `*= 0.75` 互相覆盖。
+            MergeMax(ref _peakLatestBits, peak);
+            WriteDoubleBits(ref _rmsLatestBits, Math.Sqrt(sumSquares / Math.Max(1, length)));
 
             if (_waveWriter is not null)
             {
                 WriteDump(resampled);
             }
 
-            _packetizer.Push(_resampledScratch, resampled);
+            packetizer.Push(_resampledScratch, resampled);
             // 每次抓取回调结束就把尾巴发出去：包长跟着抓取粒度走（S/PDIF 上 128 帧 ≈ 2.67 ms），
             // 而不是固定攒满 240 帧再发——后者在 2.67 ms 粒度下会多等 0–5 ms。
-            _packetizer.Flush();
+            packetizer.Flush();
 
             TrackSendInterval();
         }
@@ -584,9 +678,8 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         var targets = ResolveTargets();
         if (targets.Count == 0)
         {
-            _linkState = EchoLinkLinkState.StreamingAwaitingReport;
-            _linkDescription = "未发现 USB 网络共享适配器，请在 PC 端填写手机 IP（手机界面会显示）";
-            Log(_linkDescription);
+            SetStatus(EchoLinkLinkState.StreamingAwaitingReport, "未发现 USB 网络共享适配器，请在 PC 端填写手机 IP（手机界面会显示）");
+            Log(Volatile.Read(ref _status).Description);
             return;
         }
 
@@ -597,9 +690,8 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                 return;
             }
 
-            _linkState = EchoLinkLinkState.Probing;
-            _linkDescription = $"正在探测 {label} ({target})";
-            Log(_linkDescription);
+            SetStatus(EchoLinkLinkState.Probing, $"正在探测 {label} ({target})");
+            Log(Volatile.Read(ref _status).Description);
             _transport.Remote = target;
 
             var deadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * _options.ProbeTimeoutMs / 1000);
@@ -607,9 +699,8 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             {
                 if (SecondsSinceReport() < 1.0)
                 {
-                    _linkState = EchoLinkLinkState.Connected;
-                    _linkDescription = $"已连通 {label} ({target})";
-                    Log(_linkDescription);
+                    SetStatus(EchoLinkLinkState.Connected, $"已连通 {label} ({target})");
+                    Log(Volatile.Read(ref _status).Description);
                     return;
                 }
 
@@ -618,10 +709,9 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         }
 
         // 没等到回报也不阻塞播放：继续向评分最高的候选发送，UI 会显示“等待回报”
-        _linkState = EchoLinkLinkState.StreamingAwaitingReport;
-        _linkDescription = $"已向 {targets[0].Target} 发送，但未收到手机回报（检查手机端是否已开始接收 / 防火墙）";
+        SetStatus(EchoLinkLinkState.StreamingAwaitingReport, $"已向 {targets[0].Target} 发送，但未收到手机回报（检查手机端是否已开始接收 / 防火墙）");
         _transport!.Remote = targets[0].Target;
-        Log(_linkDescription);
+        Log(Volatile.Read(ref _status).Description);
     }
 
     private List<(IPEndPoint Target, string Label)> ResolveTargets()
@@ -721,10 +811,105 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         return ticks == 0 ? double.MaxValue : (Stopwatch.GetTimestamp() - ticks) / (double)Stopwatch.Frequency;
     }
 
+    /// <summary>
+    /// 重建「保活流 + 环回抓取」这一组。
+    ///
+    /// 顺序不能反：环回的引擎周期是蹭保活流建立起来的（路径 B）。
+    /// 早期恢复代码只重开其中一条，结果是抓取粒度悄悄从 2.67 ms 退回 10 ms，
+    /// 延迟变大，而界面上完全看不出来。
+    /// </summary>
+    private void RecoverCaptureGroup(string reason, int attempt)
+    {
+        if (_stop)
+        {
+            return;
+        }
+
+        Log($"音频链路中断（{reason}），第 {attempt + 1} 次重建…");
+
+        // 1) 先停环回：释放端点，避免和新的保活流抢同一台设备
+        try
+        {
+            _capture?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log("关闭环回抓取失败: " + ex.Message);
+        }
+
+        _capture = null;
+
+        // 2) 再重建保活流
+        if (_options.EnableKeepAlive)
+        {
+            try
+            {
+                _keepAlive?.Dispose();
+            }
+            catch (Exception)
+            {
+                // 已经死掉的流，Dispose 失败无所谓
+            }
+
+            _keepAlive = null;
+
+            var renderer = new KeepAliveRenderer(
+                _options.CaptureDeviceId,
+                _options.PreferSmallPeriodKeepAlive,
+                _options.CaptureDeviceName);
+
+            try
+            {
+                renderer.Start();
+                foreach (var warning in renderer.DrainWarnings())
+                {
+                    Log(warning);
+                }
+
+                _keepAlive = renderer;
+                Log($"保活流已重建：{renderer.EngineInfo?.EnginePeriodMs:F2} ms 引擎周期");
+            }
+            catch (Exception ex)
+            {
+                renderer.Dispose();
+                _lastError = ex.Message;
+                Log("重建保活流失败: " + ex.Message);
+            }
+        }
+
+        // 3) 最后起环回
+        try
+        {
+            var capture = new LoopbackCapture(
+                _options.CaptureDeviceId,
+                _options.CaptureMode,
+                this,
+                _options.CaptureDeviceName);
+
+            capture.Start();
+            var info = capture.EngineInfo ?? throw new InvalidOperationException("环回抓取没有返回引擎信息");
+
+            _capture = capture;
+            _lastError = null;
+            Log($"环回抓取已重建：{info}");
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            Log("重建环回抓取失败: " + ex.Message);
+            SetStatus(EchoLinkLinkState.Faulted, "音频端点重建失败，正在按退避重试（详见日志）");
+        }
+    }
+
     private void MonitorThread()
     {
         var lastTick = Stopwatch.GetTimestamp();
-        var restartAttempts = 0;
+
+        // 恢复策略：指数退避（1/2/4/8/16 秒，封顶 30 秒）。
+        // 旧实现固定每秒重试、5 次后永久放弃 —— 拔插设备超过 5 秒就需要用户手动重启。
+        var recoveryAttempts = 0;
+        var nextRecoveryMs = 0.0;
+        var stableSinceMs = -1.0;
 
         while (!_stop)
         {
@@ -733,9 +918,10 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             var now = Stopwatch.GetTimestamp();
             var elapsed = (now - lastTick) / (double)Stopwatch.Frequency;
             lastTick = now;
+            var nowMs = _clock.Elapsed.TotalMilliseconds;
 
             var sent = _transport?.PacketsSent ?? 0;
-            _packetsPerSecond = elapsed > 0 ? (sent - _lastSentPackets) / elapsed : 0;
+            WriteDoubleBits(ref _packetsPerSecondBits, elapsed > 0 ? (sent - _lastSentPackets) / elapsed : 0);
             _lastSentPackets = sent;
 
             // 每秒重发一次音量：手机重连/丢包后也能自动追平，不用用户再动滑条
@@ -744,67 +930,65 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                 _transport?.SendControl(PacketFormat.ControlSetGain, _phoneVolume);
             }
 
-            // 电平台自然衰减
-            _peakHold *= 0.75;
-            _rmsInstant *= 0.5;
+            // 电平：取走抓取线程在本秒内合并出的峰值，再在显示副本上衰减
+            var peakNow = ReadDoubleBits(ref _peakLatestBits);
+            WriteDoubleBits(ref _peakLatestBits, 0);
+            _peakDisplay = Math.Max(peakNow, _peakDisplay * 0.75);
 
-            if (_capture is { IsRunning: false } && !_stop)
-            {
-                _lastError = _capture.FatalError ?? "环回抓取已停止";
-                if (restartAttempts < 5)
-                {
-                    restartAttempts++;
-                    Log($"环回抓取中断（{_lastError}），第 {restartAttempts} 次尝试重开…");
-                    try
-                    {
-                        _capture.Dispose();
-                        _capture = new LoopbackCapture(_options.CaptureDeviceId, _options.CaptureMode, this, _options.CaptureDeviceName);
-                        _capture.Start();
-                        _resampler = new StreamingResampler(_capture.EngineInfo!.Format.SampleRate);
-                        Log($"环回抓取已重开：{_capture.EngineInfo}");
-                    }
-                    catch (Exception ex)
-                    {
-                        _lastError = ex.Message;
-                        Log("重开环回抓取失败: " + ex.Message);
-                    }
-                }
-                else
-                {
-                    _linkState = EchoLinkLinkState.Faulted;
-                    _linkDescription = "环回抓取反复失败，请检查输出设备";
-                }
-            }
-            else if (_capture is { IsRunning: true })
-            {
-                restartAttempts = 0;
-            }
+            var rmsNow = ReadDoubleBits(ref _rmsLatestBits);
+            WriteDoubleBits(ref _rmsLatestBits, 0);
+            _rmsDisplay = Math.Max(rmsNow, _rmsDisplay * 0.5);
 
-            if (_options.EnableKeepAlive && _keepAlive is { IsRunning: false } && !_stop)
-            {
-                try
-                {
-                    _keepAlive.Dispose();
-                    _keepAlive = new KeepAliveRenderer(_options.CaptureDeviceId, _options.PreferSmallPeriodKeepAlive, _options.CaptureDeviceName);
-                    _keepAlive.Start();
-                    foreach (var warning in _keepAlive.DrainWarnings())
-                    {
-                        Log(warning);
-                    }
+            var captureDead = _capture is { IsRunning: false };
+            var keepAliveDead = _options.EnableKeepAlive && _keepAlive is { IsRunning: false };
 
-                    Log($"保活流已重开：{_keepAlive.EngineInfo}");
-                }
-                catch (Exception ex)
+            if (!captureDead && !keepAliveDead)
+            {
+                // 连续稳定运行 10 秒才算真的恢复。
+                // 否则设备接触不良时每次"成功一瞬间"都会把退避计数清零，变成无限快速重建。
+                if (stableSinceMs < 0)
                 {
-                    Log("重开保活流失败: " + ex.Message);
+                    stableSinceMs = nowMs;
+                }
+                else if (nowMs - stableSinceMs >= 10_000 && recoveryAttempts > 0)
+                {
+                    recoveryAttempts = 0;
+                    nextRecoveryMs = 0;
+                }
+
+                if (CurrentLinkState == EchoLinkLinkState.Faulted)
+                {
+                    SetStatus(EchoLinkLinkState.StreamingAwaitingReport, "音频链路已恢复，等待手机回报…");
+                }
+
+                if (_capture is { IsRunning: true })
+                {
+                    continue;
                 }
             }
 
-            if (_linkState == EchoLinkLinkState.Connected && SecondsSinceReport() > 5)
+            stableSinceMs = -1;
+
+            // 退避期内不再尝试，避免设备被拔掉时每秒重建一次把日志刷满
+            if (nowMs < nextRecoveryMs)
             {
-                _linkState = EchoLinkLinkState.StreamingAwaitingReport;
-                _linkDescription = "手机回报中断（超过 5 秒），仍在发送";
-                Log(_linkDescription);
+                continue;
+            }
+
+            var reason = captureDead
+                ? _capture?.FatalError ?? "环回抓取已停止"
+                : "保活流已停止";
+
+            RecoverCaptureGroup(reason, recoveryAttempts);
+
+            recoveryAttempts++;
+            var backoffSeconds = Math.Min(30.0, Math.Pow(2, recoveryAttempts - 1));
+            nextRecoveryMs = nowMs + (backoffSeconds * 1000.0);
+
+            if (CurrentLinkState == EchoLinkLinkState.Connected && SecondsSinceReport() > 5)
+            {
+                SetStatus(EchoLinkLinkState.StreamingAwaitingReport, "手机回报中断（超过 5 秒），仍在发送");
+                Log(Volatile.Read(ref _status).Description);
             }
         }
     }
@@ -825,10 +1009,9 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                 "旧版 APK 无法解析变长音频包（会全部丢弃，表现为完全没声音）。请重装新版 APK。");
         }
 
-        if (_linkState is EchoLinkLinkState.Probing or EchoLinkLinkState.StreamingAwaitingReport)
+        if (CurrentLinkState is EchoLinkLinkState.Probing or EchoLinkLinkState.StreamingAwaitingReport)
         {
-            _linkState = EchoLinkLinkState.Connected;
-            _linkDescription = $"已连通 {source}";
+            SetStatus(EchoLinkLinkState.Connected, $"已连通 {source}");
             Log($"手机回报到达：来自 {source}，水位 {report.WaterMs}ms / 目标 {report.TargetWaterMs}ms");
         }
         else if (first)
@@ -844,10 +1027,24 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         var line = $"{DateTime.Now:HH:mm:ss.fff}  {message}";
         lock (_logLock)
         {
-            _log.Add(line);
-            if (_log.Count > 400)
+            _logRing[_logHead] = line;
+            _logHead = (_logHead + 1) % LogCapacity;
+            if (_logCount < LogCapacity)
             {
-                _log.RemoveRange(0, 100);
+                _logCount++;
+            }
+        }
+
+        // 队列满了（磁盘慢/被杀）就丢掉这条，绝不阻塞调用线程
+        if (_logFileQueue is { } queue && !queue.IsAddingCompleted)
+        {
+            try
+            {
+                queue.TryAdd(line);
+            }
+            catch (Exception)
+            {
+                // 关闭竞态，忽略
             }
         }
 
@@ -858,8 +1055,108 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
     {
         lock (_logLock)
         {
-            return _log.ToArray();
+            var result = new string[_logCount];
+            var start = (_logHead - _logCount + LogCapacity) % LogCapacity;
+            for (var i = 0; i < _logCount; i++)
+            {
+                result[i] = _logRing[(start + i) % LogCapacity];
+            }
+
+            return result;
         }
+    }
+
+    /// <summary>日志目录（界面上的「打开日志目录」用它）。</summary>
+    public static string LogDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "EchoLink",
+        "logs");
+
+    private void StartLogFile()
+    {
+        if (_logFileThread is not null)
+        {
+            return;
+        }
+
+        try
+        {
+            var directory = LogDirectory;
+            Directory.CreateDirectory(directory);
+
+            // 只留最近 7 天的日志，避免无限增长
+            try
+            {
+                foreach (var old in Directory.GetFiles(directory, "echolink-*.log"))
+                {
+                    if (File.GetLastWriteTimeUtc(old) < DateTime.UtcNow.AddDays(-7))
+                    {
+                        File.Delete(old);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // 清理失败不影响记录
+            }
+
+            var path = Path.Combine(directory, $"echolink-{DateTime.Now:yyyyMMdd}.log");
+            var queue = new BlockingCollection<string>(4096);
+            var thread = new Thread(() => LogFileLoop(path, queue))
+            {
+                IsBackground = true,
+                Name = "EchoLink-LogFile",
+            };
+
+            thread.Start();
+            _logFileQueue = queue;
+            _logFileThread = thread;
+
+            Log($"日志文件：{path}");
+        }
+        catch (Exception ex)
+        {
+            Log("日志落盘不可用（仅影响排查，不影响播放）: " + ex.Message);
+        }
+    }
+
+    /// <summary>批量写盘：一次拿到多条就合并写，减少磁盘同步次数。</summary>
+    private static void LogFileLoop(string path, BlockingCollection<string> queue)
+    {
+        try
+        {
+            using var writer = new StreamWriter(path, append: true) { AutoFlush = false };
+            foreach (var line in queue.GetConsumingEnumerable())
+            {
+                writer.WriteLine(line);
+                while (queue.TryTake(out var more))
+                {
+                    writer.WriteLine(more);
+                }
+
+                writer.Flush();
+            }
+        }
+        catch (Exception)
+        {
+            // 磁盘只读/无权限：放弃落盘，内存日志照常
+        }
+    }
+
+    private void StopLogFile()
+    {
+        try
+        {
+            _logFileQueue?.CompleteAdding();
+        }
+        catch (Exception)
+        {
+            // 忽略
+        }
+
+        _logFileThread?.Join(TimeSpan.FromSeconds(2));
+        _logFileQueue = null;
+        _logFileThread = null;
     }
 }
 

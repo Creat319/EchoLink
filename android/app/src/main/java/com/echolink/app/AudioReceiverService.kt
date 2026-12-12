@@ -35,6 +35,19 @@ class AudioReceiverService : Service() {
     private var notificationJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /**
+     * Wi-Fi 锁。
+     *
+     * PARTIAL_WAKE_LOCK 只保证 CPU 不睡，**管不住 Wi-Fi 射频**：息屏后 Wi-Fi 会进入
+     * 省电模式甚至短暂休眠，表现为隔几秒来一次成簇到达，接着就是水位被打穿、欠载。
+     * 局域网模式必须两把锁一起持：
+     *  - HIGH_PERF：息屏/后台仍然保持高性能；
+     *  - LOW_LATENCY（API 29+）：允许系统和调制解调器把延迟优先于功耗。
+     * USB 网络共享走 rndis 网卡，Wi-Fi 射频不参与，但用户往往同时开着 Wi-Fi，
+     * 所以只要 Wi-Fi 是开的就一并持锁——代价是耗电，收益是不断音。
+     */
+    private val wifiLocks = mutableListOf<android.net.wifi.WifiManager.WifiLock>()
+
     override fun onCreate() {
         super.onCreate()
         settingsStore = SettingsStore(this)
@@ -47,6 +60,7 @@ class AudioReceiverService : Service() {
             ACTION_START -> {
                 startInForeground()
                 acquireWakeLock()
+                acquireWifiLocks()
                 controller.start(settingsStore.load())
                 watchForNotifications()
             }
@@ -191,6 +205,41 @@ class AudioReceiverService : Service() {
     private fun releaseWakeLock() {
         wakeLock?.let { runCatching { it.release() } }
         wakeLock = null
+        releaseWifiLocks()
+    }
+
+    private fun acquireWifiLocks() {
+        if (wifiLocks.isNotEmpty()) {
+            return
+        }
+
+        val manager = runCatching {
+            applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+        }.getOrNull() ?: return
+
+        // Wi-Fi 没开就不必持锁（纯 USB 共享场景），省电
+        if (runCatching { manager.isWifiEnabled }.getOrDefault(false).not()) {
+            return
+        }
+
+        fun add(mode: Int, tag: String) {
+            runCatching {
+                val lock = manager.createWifiLock(mode, tag)
+                lock.setReferenceCounted(false)
+                lock.acquire()
+                wifiLocks += lock
+            }
+        }
+
+        add(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "EchoLink::wifi-perf")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            add(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "EchoLink::wifi-low-latency")
+        }
+    }
+
+    private fun releaseWifiLocks() {
+        wifiLocks.forEach { runCatching { if (it.isHeld) it.release() } }
+        wifiLocks.clear()
     }
 
     companion object {
