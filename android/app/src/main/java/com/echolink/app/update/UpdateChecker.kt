@@ -19,7 +19,18 @@ object UpdateChecker {
     const val ENDPOINT =
         "http://carovo.shop/api/version.php?format=json&key=ae5d71d171e39cc04defc29293506fc0"
 
-    const val ANDROID_DOWNLOAD_URL = "http://119.29.227.224:20019/dl/android"
+    /**
+     * 版本接口开关。当前**保持开启**：版本接口仍然正常。
+     *
+     * 挂掉的是**下载服务器**，所以下载地址改到了网盘，见 [DOWNLOAD_PAGE_URL]。
+     * 将来版本接口也停掉时改成 false：不再发请求，也不会让用户白等超时。
+     */
+    const val VERSION_CHECK_ENABLED = true
+
+    /** 网盘下载页（临时方案）。 */
+    const val DOWNLOAD_PAGE_URL = "https://pan.quark.cn/s/b0a941e3ec4c"
+
+    const val ANDROID_DOWNLOAD_URL = DOWNLOAD_PAGE_URL
 
     data class Result(
         val latestVersion: String,
@@ -32,6 +43,11 @@ object UpdateChecker {
      * [endpoint] 可覆盖，仅为了让单元测试能指向本地服务端——线上永远用 [ENDPOINT]。
      */
     fun check(currentVersion: String, endpoint: String = ENDPOINT): Result? {
+        // 只在用线上接口时才短路；单元测试传本地 endpoint，仍然走真实请求
+        if (!VERSION_CHECK_ENABLED && endpoint == ENDPOINT) {
+            return null
+        }
+
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {

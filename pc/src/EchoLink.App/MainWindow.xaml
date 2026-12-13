@@ -148,6 +148,16 @@
                             Foreground="{StaticResource BrandGreen}"
                             Visibility="{Binding HasUpdate, Converter={StaticResource BoolToVisibility}}" />
 
+                    <!-- 常驻入口：版本接口停用后，「有新版本」那条永远不会出现，
+                         没有这个按钮用户就再也点不到下载页了 -->
+                    <Button Content="网盘下载最新版"
+                            Command="{Binding OpenDownloadCommand}"
+                            Background="Transparent" BorderThickness="0"
+                            Padding="0" Margin="0,0,0,6"
+                            HorizontalContentAlignment="Left"
+                            FontSize="11" Opacity="0.55"
+                            ToolTip="打开网盘，里面有 Windows 安装包和手机 APK" />
+
                     <!-- 应用内退出：托盘图标在 Win10/11 默认被收进溢出区，不少人找不到 -->
                     <Button Content="退出 EchoLink"
                             Click="OnExitClicked"

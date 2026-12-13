@@ -800,16 +800,17 @@ private fun UpdateCard(state: ReceiverState, onCheckUpdate: () -> Unit, onOpenDo
             }
         }
 
-        if (state.latestVersion != null) {
-            Spacer(Modifier.height(8.dp))
-            Button(
-                onClick = onOpenDownload,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.tertiary,
-                ),
-            ) {
-                Text(Tr.downloadVersion(state.latestVersion))
-            }
+        // 下载入口必须常驻：版本接口停用后 latestVersion 永远是 null，
+        // 只在「有新版本」时才显示按钮，用户就再也点不到下载页了
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = onOpenDownload,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.tertiary,
+            ),
+        ) {
+            val latest = state.latestVersion
+            Text(if (latest != null) Tr.downloadVersion(latest) else Tr.t("打开网盘下载"))
         }
     }
 }

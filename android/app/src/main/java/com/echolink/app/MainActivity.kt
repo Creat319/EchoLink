@@ -168,7 +168,15 @@ class MainActivity : ComponentActivity() {
             when {
                 result == null -> {
                     if (!quiet) {
-                        EchoLinkStateHolder.setUpdate("检查失败（离线或服务不可用）", null)
+                        // 服务器到期后版本接口已停用，别再让用户以为是自己的网络问题
+                        EchoLinkStateHolder.setUpdate(
+                            if (UpdateChecker.VERSION_CHECK_ENABLED) {
+                                "检查失败（离线或服务不可用）"
+                            } else {
+                                com.echolink.app.i18n.Tr.t("版本检查已停用，请用网盘下载")
+                            },
+                            null,
+                        )
                     }
                 }
 

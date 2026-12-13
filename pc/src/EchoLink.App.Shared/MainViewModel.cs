@@ -280,7 +280,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             if (!quiet)
             {
-                UpdateStatusText = "检查失败（离线或服务不可用）";
+                // 服务器到期后版本接口已停用，别再让用户以为是"自己网络不好"
+                UpdateStatusText = UpdateChecker.VersionCheckEnabled
+                    ? "检查失败（离线或服务不可用）"
+                    : "版本检查已停用 · 请用「网盘下载」";
             }
 
             return;

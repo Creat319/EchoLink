@@ -21,9 +21,27 @@ public static class UpdateChecker
     public const string Endpoint =
         "http://carovo.shop/api/version.php?format=json&key=ae5d71d171e39cc04defc29293506fc0";
 
-    public const string WindowsDownloadUrl = "http://119.29.227.224:20019/dl/windows";
+    /// <summary>
+    /// 版本接口开关。当前**保持开启**：版本接口（carovo.shop）仍然正常。
+    ///
+    /// 出问题的是**下载服务器**（119.29.227.224:20019）——它到期了，
+    /// 所以下载地址已经改到网盘，见 <see cref="DownloadPageUrl"/>。
+    /// 万一将来版本接口也停掉，把这里改成 false 即可：不会再发请求，
+    /// 也不会让用户白等 6 秒超时。
+    ///
+    /// 用 static readonly 而不是 const：const 会让编译器把后面整个方法体判成
+    /// 不可达代码（CS0162）。
+    /// </summary>
+    public static readonly bool VersionCheckEnabled = true;
 
-    public const string AndroidDownloadUrl = "http://119.29.227.224:20019/dl/android";
+    /// <summary>网盘下载页（临时方案，服务器到期后统一走这里）。</summary>
+    public const string DownloadPageUrl = "https://pan.quark.cn/s/b0a941e3ec4c";
+
+    /// <summary>Windows 安装包下载页。</summary>
+    public const string WindowsDownloadUrl = DownloadPageUrl;
+
+    /// <summary>手机端安装包下载页（同一个网盘目录，PC 端也会用到）。</summary>
+    public const string AndroidDownloadUrl = DownloadPageUrl;
 
     private static readonly HttpClient Http = new()
     {
@@ -33,6 +51,10 @@ public static class UpdateChecker
     /// <summary>查询最新版本。任何失败（离网、超时、返回异常）都返回 null，不影响主流程。</summary>
     public static async Task<UpdateInfo?> CheckAsync(CancellationToken cancellationToken = default)
     {
+        if (!VersionCheckEnabled)
+        {
+            return null;
+        }
         try
         {
             using var response = await Http.GetAsync(Endpoint, cancellationToken).ConfigureAwait(false);
