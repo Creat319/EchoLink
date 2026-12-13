@@ -31,6 +31,11 @@ constexpr int32_t kBurstsPerBuffer = 2;
 constexpr int32_t kMinBufferCapacityFrames = 1024;
 constexpr int32_t kGapFadeFrames = 48;  // 1 ms @48k：缺包静音洞两端的淡出/淡入长度
 
+// PC 端的发包批次：抓取回调结束就把这一批发出去，而 HDMI / 虚拟声卡这类端点的
+// 引擎周期是 10 ms（480 帧）。所以手机侧看到的到达是「每 10 ms 来一批」，
+// 水位天然是一个 10 ms 高的锯齿。
+constexpr int32_t kSenderBatchFrames = 480;
+
 inline int64_t nowNanos() {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -491,15 +496,34 @@ int32_t AudioEngine::readFrames(int16_t* out, int32_t frames) {
         LOGI("prefill done: water=%lld frames (min target %d)", static_cast<long long>(level), minTarget);
     }
 
-    // 积压保护：超过 target + 3 个 burst 才丢帧，带迟滞（回到 target + 1 burst 以内才解除），
-    // 避免在阈值附近反复丢帧。丢完做 2.5 ms 淡入。
+    // 积压保护：超过阈值才丢帧，带迟滞（回落到释放线以内才解除），丢完做 2.5 ms 淡入。
+    //
+    // 阈值**不能只按 burst 算**（旧版是 target + 3*burst）。原因：
+    //  - PC 端每个抓取回调发一批，10 ms 引擎周期下就是「一批 480 帧、每 10 ms 一次」；
+    //  - 所以手机侧的水位是锯齿：低谷在 target，峰值在 target + 10 ms；
+    //  - 旧阈值 target + 3*burst 在 burst 很小的旧机型上（96 帧 = 2 ms → 只有 +6 ms）
+    //    **比锯齿峰值还低**，于是每一批数据都触发一次丢帧；
+    //  - 每次丢帧跳读位置并做 2.5 ms 淡入，连起来就是用户听到的「滋滋」电流声。
+    //
+    // 这也解释了那个现象：手动把目标水位调大后，锯齿整体上移、
+    // 峰值不再越过原阈值，电流声就消失了 —— 但那是靠加延迟换来的，
+    // 自动模式下目标由闭环决定，压不住锯齿，于是问题复现。
+    //
+    // 现在按「至少两个发包批次」给余量：正常锯齿永远不会触发丢帧，
+    // 只有真正的积压（网络重排、长停顿后一次性涌入）才会丢。
     if (target > 0) {
         const int32_t burst = _framesPerBurst.load(std::memory_order_relaxed) > 0
                                   ? _framesPerBurst.load(std::memory_order_relaxed)
                                   : 240;
         const double level = static_cast<double>(writeHead) - _readPos;
-        const double trigger = static_cast<double>(target) + 3.0 * burst;
-        const double release = static_cast<double>(target) + 1.0 * burst;
+        // 锯齿峰值恰好是 target + 一个批次（10 ms），所以余量取 1.5 个批次（15 ms）
+        // 留 5 ms 给到达抖动；释放线取 0.75 个批次（7.5 ms），迟滞仍然足够。
+        const double triggerHeadroom =
+            std::max(3.0 * burst, 1.5 * kSenderBatchFrames);
+        const double releaseHeadroom =
+            std::max(1.0 * burst, 0.75 * kSenderBatchFrames);
+        const double trigger = static_cast<double>(target) + triggerHeadroom;
+        const double release = static_cast<double>(target) + releaseHeadroom;
 
         if (!_dropActive && level > trigger) {
             _dropActive = true;
