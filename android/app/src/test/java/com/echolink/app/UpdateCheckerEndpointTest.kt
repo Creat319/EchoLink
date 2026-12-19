@@ -39,6 +39,9 @@ class UpdateCheckerEndpointTest {
             "/noversion" to (200 to """{"code":0,"scope":"user"}"""),
             "/notjson" to (200 to "<html>502 Bad Gateway</html>"),
             "/error" to (500 to """{"code":0,"version":"9.9.9"}"""),
+            "/notes" to (200 to """{"code":0,"version":"0.3.10","scope":"user","notes":"- 修复 A\n- 新增 B"}"""),
+            "/nullnotes" to (200 to """{"code":0,"version":"0.3.10","scope":"user","notes":null}"""),
+            "/numbernotes" to (200 to """{"code":0,"version":"0.3.10","scope":"user","notes":123}"""),
         )
 
         @BeforeClass
@@ -107,6 +110,31 @@ class UpdateCheckerEndpointTest {
         assertNotNull(result)
         assertEquals("0.3.10", result!!.latestVersion)
         assertTrue(result.isNewer)
+    }
+
+    @Test
+    fun notesAreParsedFromResponse() {
+        val result = UpdateChecker.check("0.3.3", "$baseUrl/notes")
+        assertNotNull(result)
+        assertEquals("- 修复 A\n- 新增 B", result!!.notes)
+    }
+
+    @Test
+    fun missingNotesFromOldServerDefaultsToEmpty() {
+        // 旧服务端只返回 code/version/scope，新增的 notes 字段必须完全可选
+        val result = UpdateChecker.check("0.3.3", "$baseUrl/ok")
+        assertNotNull(result)
+        assertEquals("", result!!.notes)
+    }
+
+    @Test
+    fun nullOrNonStringNotesDefaultsToEmpty() {
+        val nullNotes = UpdateChecker.check("0.3.3", "$baseUrl/nullnotes")
+        val numberNotes = UpdateChecker.check("0.3.3", "$baseUrl/numbernotes")
+        assertNotNull(nullNotes)
+        assertEquals("", nullNotes!!.notes)
+        assertNotNull(numberNotes)
+        assertEquals("", numberNotes!!.notes)
     }
 
     @Test

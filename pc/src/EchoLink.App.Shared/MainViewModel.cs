@@ -130,6 +130,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         InstallVirtualAudioCommand = new RelayCommand(OpenVirtualAudioDownload);
         RescanMicCommand = new RelayCommand(ConfigureMic);
         OpenDownloadCommand = new RelayCommand(OpenDownloadPage);
+        ViewUpdateCommand = new RelayCommand(ShowUpdateNotes);
 
         ApplySettingsToState();
         RefreshDevices();
@@ -164,6 +165,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand RescanMicCommand { get; }
 
     public RelayCommand OpenDownloadCommand { get; }
+
+    /// <summary>
+    /// 侧边栏「有新版本 · 查看更新内容」命令：有更新内容时请求宿主弹窗展示，
+    /// 用户确认后再下载；没有更新内容（旧服务端）时直接打开下载页。
+    /// </summary>
+    public RelayCommand ViewUpdateCommand { get; }
 
     private const string VirtualAudioDownloadUrl = "https://vb-audio.com/Cable/";
 
@@ -291,18 +298,45 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         if (UpdateChecker.IsNewer(info.Version, LocalVersion))
         {
+            _latestVersion = info.Version;
+            UpdateNotesText = info.Notes;
             HasUpdate = true;
-            UpdateLinkText = $"有新版本 {info.Version} · 下载";
-            AppendLog($"[更新] 发现新版本 {info.Version}（当前 {LocalVersion}）：{UpdateChecker.WindowsDownloadUrl}");
+            UpdateLinkText = string.IsNullOrWhiteSpace(info.Notes)
+                ? $"有新版本 {info.Version} · 下载"
+                : $"有新版本 {info.Version} · 查看更新内容";
+            var notesForLog = string.IsNullOrWhiteSpace(info.Notes)
+                ? string.Empty
+                : "；更新内容：" + info.Notes.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
+            AppendLog($"[更新] 发现新版本 {info.Version}（当前 {LocalVersion}）：{UpdateChecker.WindowsDownloadUrl}{notesForLog}");
         }
         else
         {
+            _latestVersion = string.Empty;
             HasUpdate = false;
+            UpdateNotesText = string.Empty;
             UpdateStatusText = $"已是最新 v{LocalVersion}";
         }
     }
 
-    private void OpenDownloadPage()
+    /// <summary>
+    /// 有新版本且有更新内容时，请各 UI 宿主弹窗展示；参数为（弹窗标题，更新内容）。
+    /// 宿主在用户确认后调用 <see cref="OpenDownloadPage"/>。
+    /// </summary>
+    public event Action<string, string>? UpdateNotesRequested;
+
+    private void ShowUpdateNotes()
+    {
+        if (HasUpdate && !string.IsNullOrWhiteSpace(UpdateNotesText) && UpdateNotesRequested is not null)
+        {
+            UpdateNotesRequested($"发现新版本 {_latestVersion}", UpdateNotesText);
+            return;
+        }
+
+        // 旧服务端没有更新内容 / 没有宿主接手弹窗：保持原来的直接下载行为
+        OpenDownloadPage();
+    }
+
+    public void OpenDownloadPage()
     {
         try
         {
@@ -358,6 +392,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         private set => Set(ref _updateLinkText, value);
     }
 
+    /// <summary>当前新版本的「更新内容」（纯文本，可含换行）；没有更新内容时为空串。</summary>
+    public string UpdateNotesText
+    {
+        get => _updateNotes;
+        private set
+        {
+            if (Set(ref _updateNotes, value))
+            {
+                OnPropertyChanged(nameof(HasUpdateNotes));
+            }
+        }
+    }
+
+    public bool HasUpdateNotes => HasUpdate && !string.IsNullOrWhiteSpace(UpdateNotesText);
+
     // ==================================================================== 导航
 
     /// <summary>0 = 主控，1 = 高级，2 = 日志，3 = 设置。</summary>
@@ -399,6 +448,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (Set(ref _hasUpdate, value))
             {
                 OnPropertyChanged(nameof(HasNoUpdate));
+                OnPropertyChanged(nameof(HasUpdateNotes));
             }
         }
     }
@@ -1077,6 +1127,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     // ---- 版本自检 ----
     private string _updateStatusText = string.Empty;
     private string _updateLinkText = string.Empty;
+    private string _updateNotes = string.Empty;
+    private string _latestVersion = string.Empty;
     private bool _hasUpdate;
     private int _selectedPageIndex;
     private string _fastEndpointHint = string.Empty;

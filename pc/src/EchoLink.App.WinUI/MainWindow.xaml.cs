@@ -21,6 +21,7 @@ public sealed partial class MainWindow : Window
         Root.DataContext = _viewModel;
         _viewModel.LogUpdated += ScrollLogToEnd;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        _viewModel.UpdateNotesRequested += OnUpdateNotesRequested;
 
         Title = "EchoLink · PC 发送端";
 
@@ -342,6 +343,57 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnClearLogClicked(object sender, RoutedEventArgs e) => _viewModel.ClearLog();
+
+    /// <summary>
+    /// 有新版本且有更新内容时由 ViewModel 触发：用 ContentDialog 展示完整更新内容，
+    /// 用户点「立即下载」再打开下载页。更新内容可能很长，放进可滚动的 ScrollViewer。
+    /// </summary>
+    private async void OnUpdateNotesRequested(string title, string notes)
+    {
+        if (Root.XamlRoot is null)
+        {
+            // 窗口还没就绪（启动瞬间就查到了新版本）：直接走原来的下载入口
+            _viewModel.OpenDownloadPage();
+            return;
+        }
+
+        var content = new ScrollViewer
+        {
+            Content = new TextBlock
+            {
+                Text = notes,
+                TextWrapping = TextWrapping.Wrap,
+            },
+            MaxHeight = 360,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            Title = title,
+            Content = content,
+            PrimaryButtonText = "立即下载",
+            CloseButtonText = "稍后",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+
+        ContentDialogResult result;
+        try
+        {
+            result = await dialog.ShowAsync();
+        }
+        catch (Exception)
+        {
+            // 例如同时已有别的内容对话框打开：不能让更新提示把主流程弄挂
+            _viewModel.OpenDownloadPage();
+            return;
+        }
+
+        if (result == ContentDialogResult.Primary)
+        {
+            _viewModel.OpenDownloadPage();
+        }
+    }
 
     private void OnExitClicked(object sender, RoutedEventArgs e) => (Application.Current as App)?.RequestExit();
 }

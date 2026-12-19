@@ -8,10 +8,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -51,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.echolink.app.LinkPhase
@@ -70,6 +74,7 @@ import java.util.Locale
 @Composable
 fun UpdateAvailableDialog(
     version: String,
+    notes: String = "",
     onDownload: () -> Unit,
     onLater: () -> Unit,
     onSkipVersion: () -> Unit,
@@ -85,8 +90,25 @@ fun UpdateAvailableDialog(
         onDismissRequest = onLater,
         title = { Text(Tr.newVersionTitle(version)) },
         text = {
-            Column {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
                 Text(Tr.currentVersionLine(currentVersion))
+                if (notes.isNotBlank()) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        Tr.t("更新内容"),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        notes,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
                 Text(
                     Tr.t("更新包会用浏览器下载，下载完点开安装即可覆盖，设置和数据都不会丢。"),
@@ -120,6 +142,7 @@ fun EchoLinkApp(
     onCheckUpdate: () -> Unit,
     onOpenDownload: () -> Unit,
     updateDialogVersion: String? = null,
+    updateDialogNotes: String = "",
     onDismissUpdateDialog: () -> Unit = {},
     onSkipUpdateVersion: () -> Unit = {},
     onReplayGuide: () -> Unit = {},
@@ -201,6 +224,7 @@ fun EchoLinkApp(
         if (updateDialogVersion != null) {
             UpdateAvailableDialog(
                 version = updateDialogVersion,
+                notes = updateDialogNotes,
                 onDownload = {
                     onDismissUpdateDialog()
                     onOpenDownload()
@@ -798,6 +822,22 @@ private fun UpdateCard(state: ReceiverState, onCheckUpdate: () -> Unit, onOpenDo
             Button(onClick = onCheckUpdate) {
                 Text(Tr.t("检查更新"))
             }
+        }
+
+        // 新版本的「更新内容」：弹窗点「稍后」后仍能在这里回看，不必再等一次检查
+        if (state.updateNotes.isNotBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = Tr.t("更新内容"),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = state.updateNotes,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         // 下载入口必须常驻：版本接口停用后 latestVersion 永远是 null，

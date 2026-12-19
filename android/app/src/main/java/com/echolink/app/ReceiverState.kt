@@ -94,6 +94,8 @@ data class ReceiverState(
     // ---- 版本自检 ----
     val updateCheckText: String = "",
     val latestVersion: String? = null,
+    /** 新版本的「更新内容」，随版本检查结果一起放在这里，设置页常驻显示。 */
+    val updateNotes: String = "",
 ) {
     val isRunning: Boolean get() = phase != LinkPhase.STOPPED
     val targetWaterFrames: Long get() = engine.targetWaterFrames
@@ -123,7 +125,11 @@ object EchoLinkStateHolder {
     }
 
     /** 版本自检结果（Activity 在 IO 线程查完写回）。 */
-    fun setUpdate(text: String, latestVersion: String?) {
-        mutable.value = mutable.value.copy(updateCheckText = text, latestVersion = latestVersion)
+    fun setUpdate(text: String, latestVersion: String?, latestNotes: String = "") {
+        mutable.value = mutable.value.copy(
+            updateCheckText = text,
+            latestVersion = latestVersion,
+            updateNotes = latestNotes,
+        )
     }
 }

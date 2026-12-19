@@ -35,6 +35,8 @@ class MainActivity : ComponentActivity() {
 
     /** 有待弹窗提醒的新版本号；null 表示不弹。 */
     private val updateDialogVersion = mutableStateOf<String?>(null)
+    /** 与弹窗版本对应的「更新内容」。 */
+    private val updateDialogNotes = mutableStateOf("")
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* 拒绝也能跑，只是没有通知 */ }
@@ -124,7 +126,11 @@ class MainActivity : ComponentActivity() {
                     onCheckUpdate = { checkUpdates(manual = true) },
                     onOpenDownload = { openDownloadPage() },
                     updateDialogVersion = updateDialogVersion.value,
-                    onDismissUpdateDialog = { updateDialogVersion.value = null },
+                    updateDialogNotes = updateDialogNotes.value,
+                    onDismissUpdateDialog = {
+                        updateDialogVersion.value = null
+                        updateDialogNotes.value = ""
+                    },
                     onSkipUpdateVersion = {
                         updateDialogVersion.value?.let { version ->
                             settingsStore.markUpdateSkipped(version)
@@ -132,9 +138,11 @@ class MainActivity : ComponentActivity() {
                             EchoLinkStateHolder.setUpdate(
                                 "有新版本 $version（已选择不再提示）",
                                 version,
+                                updateDialogNotes.value,
                             )
                         }
                         updateDialogVersion.value = null
+                        updateDialogNotes.value = ""
                     },
                     onReplayGuide = { showOnboarding = true },
                 )
@@ -184,6 +192,7 @@ class MainActivity : ComponentActivity() {
                     EchoLinkStateHolder.setUpdate(
                         "有新版本 ${result.latestVersion}（当前 v$local）",
                         result.latestVersion,
+                        result.notes,
                     )
 
                     // 自动检查时尊重"不再提示此版本"；手点检查则每次都弹
@@ -194,6 +203,7 @@ class MainActivity : ComponentActivity() {
                         )
                     ) {
                         updateDialogVersion.value = result.latestVersion
+                        updateDialogNotes.value = result.notes
                     }
                 }
 

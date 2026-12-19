@@ -60,4 +60,29 @@ class UpdateCheckerTest {
         assertFalse(UpdateChecker.isNewer("", "0.0.1"))
         assertFalse(UpdateChecker.isNewer(null, "0.3.0"))
     }
-}
+
+    // ---- 更新内容（notes）规范化 ----
+
+    @Test
+    fun nullOrBlankNotesBecomeEmpty() {
+        assertEquals("", UpdateChecker.normalizeNotes(null))
+        assertEquals("", UpdateChecker.normalizeNotes(""))
+        assertEquals("", UpdateChecker.normalizeNotes("   \n\t "))
+    }
+
+    @Test
+    fun notesLineEndingsAreNormalizedAndTrimmed() {
+        assertEquals("a\nb\nc", UpdateChecker.normalizeNotes("  a\r\nb\rc  "))
+    }
+
+    @Test
+    fun notesControlCharactersAreRemovedButNewlinesKept() {
+        assertEquals("ab\tc\nd", UpdateChecker.normalizeNotes("a\u0007b\tc\nd"))
+    }
+
+    @Test
+    fun overlyLongNotesAreTruncated() {
+        val notes = "x".repeat(2500)
+        assertEquals(2000, UpdateChecker.normalizeNotes(notes).length)
+    }
+    }

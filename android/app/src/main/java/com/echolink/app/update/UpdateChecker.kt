@@ -32,6 +32,8 @@ object UpdateChecker {
     data class Result(
         val latestVersion: String,
         val isNewer: Boolean,
+        /** 服务端随版本号返回的「更新内容」；旧服务端没有 notes 字段时为空串。 */
+        val notes: String = "",
     )
 
     /**
@@ -69,12 +71,48 @@ object UpdateChecker {
                 return null
             }
 
-            Result(latestVersion = latest, isNewer = isNewer(latest, currentVersion))
+            // 旧版服务端没有 notes 字段：按空串处理，不能影响版本检查
+            val rawNotes = if (json.has("notes") && !json.isNull("notes")) {
+                json.opt("notes") as? String
+            } else {
+                null
+            }
+
+            Result(
+                latestVersion = latest,
+                isNewer = isNewer(latest, currentVersion),
+                notes = normalizeNotes(rawNotes),
+            )
         } catch (_: Throwable) {
             null
         } finally {
             connection?.disconnect()
         }
+    }
+
+    private const val MAX_NOTES_LENGTH = 2000
+
+    /**
+     * 规范化更新内容：统一换行、去掉控制字符、限制长度，避免异常响应把弹窗撑爆。
+     * 空白内容返回空串，界面据此决定是否展示「更新内容」区块。
+     */
+    fun normalizeNotes(raw: String?): String {
+        if (raw.isNullOrBlank()) {
+            return ""
+        }
+        val text = raw.replace("\r\n", "\n").replace('\r', '\n').trim()
+        val filtered = buildString {
+            for (ch in text) {
+                if (length >= MAX_NOTES_LENGTH) {
+                    break
+                }
+                if (ch != '\n' && ch != '\t' && ch.isISOControl()) {
+                    continue
+                }
+                append(ch)
+            }
+        }
+        return filtered.trim()
     }
 
     /**

@@ -666,6 +666,7 @@ class AudioEngineController(
                 micError = micUplink?.openError,
                 updateCheckText = previous.updateCheckText,
                 latestVersion = previous.latestVersion,
+                updateNotes = previous.updateNotes,
             ),
         )
     }

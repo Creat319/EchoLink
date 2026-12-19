@@ -14,6 +14,7 @@ public partial class MainWindow : Window
 
         _viewModel = (MainViewModel)DataContext;
         _viewModel.LogUpdated += ScrollLogToEnd;
+        _viewModel.UpdateNotesRequested += OnUpdateNotesRequested;
         Closed += (_, _) => _viewModel.Shutdown();
 
         // 默认尺寸可能比工作区还高（1080p + 任务栏），先按工作区收敛再居中，
@@ -73,6 +74,24 @@ public partial class MainWindow : Window
     }
 
     private void OnClearLogClicked(object sender, RoutedEventArgs e) => _viewModel.ClearLog();
+
+    /// <summary>
+    /// 有新版本且有更新内容时由 ViewModel 触发：先让用户看清这一版改了什么，
+    /// 点「确定」再打开下载页，点「取消」就留在当前版本。
+    /// </summary>
+    private void OnUpdateNotesRequested(string title, string notes)
+    {
+        var result = MessageBox.Show(
+            this,
+            notes,
+            title,
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Information);
+        if (result == MessageBoxResult.OK)
+        {
+            _viewModel.OpenDownloadPage();
+        }
+    }
 
     /// <summary>
     /// 应用内退出。托盘图标在 Win10/11 默认收进溢出区，不容易找，

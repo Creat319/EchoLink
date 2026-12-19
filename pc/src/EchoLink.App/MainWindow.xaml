@@ -140,7 +140,7 @@
                             FontSize="11" Opacity="0.55"
                             Visibility="{Binding HasNoUpdate, Converter={StaticResource BoolToVisibility}}" />
                     <Button Content="{Binding UpdateLinkText}"
-                            Command="{Binding OpenDownloadCommand}"
+                            Command="{Binding ViewUpdateCommand}"
                             Background="Transparent" BorderThickness="0"
                             Padding="0" Margin="0,0,0,6"
                             HorizontalContentAlignment="Left"

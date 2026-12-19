@@ -3,8 +3,8 @@ using System.Text.Json;
 
 namespace EchoLink.Core.Update;
 
-/// <summary>服务端返回的版本信息。</summary>
-public sealed record UpdateInfo(string Version, int Code, string Scope)
+/// <summary>服务端返回的版本信息。Notes 是随版本号返回的「更新内容」，旧版服务端没有该字段时为空串。</summary>
+public sealed record UpdateInfo(string Version, int Code, string Scope, string Notes = "")
 {
     public bool IsUsable => Code == 0 && !string.IsNullOrWhiteSpace(Version);
 }
@@ -57,27 +57,79 @@ public static class UpdateChecker
             }
 
             var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            using var document = JsonDocument.Parse(json);
-            var root = document.RootElement;
-
-            var code = root.TryGetProperty("code", out var codeElement) && codeElement.TryGetInt32(out var parsed)
-                ? parsed
-                : -1;
-            var version = root.TryGetProperty("version", out var versionElement)
-                ? versionElement.GetString() ?? string.Empty
-                : string.Empty;
-            var scope = root.TryGetProperty("scope", out var scopeElement)
-                ? scopeElement.GetString() ?? string.Empty
-                : string.Empty;
-
-            var info = new UpdateInfo(version, code, scope);
-            return info.IsUsable ? info : null;
+            return ParseResponse(json);
         }
         catch (Exception)
         {
             // 更新检查是锦上添花，绝不能让主流程报错
             return null;
         }
+    }
+
+    private const int MaxNotesLength = 2000;
+
+    /// <summary>
+    /// 解析版本接口返回的 JSON。独立成纯函数便于单元测试；任何异常/字段异常都返回 null，
+    /// 不把异常抛给调用方。notes 缺失、为 null 或不是字符串时按空串处理（兼容旧版服务端）。
+    /// </summary>
+    public static UpdateInfo? ParseResponse(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var code = root.TryGetProperty("code", out var codeElement) && codeElement.TryGetInt32(out var parsed)
+                ? parsed
+                : -1;
+            var version = root.TryGetProperty("version", out var versionElement) && versionElement.ValueKind == JsonValueKind.String
+                ? versionElement.GetString() ?? string.Empty
+                : string.Empty;
+            var scope = root.TryGetProperty("scope", out var scopeElement) && scopeElement.ValueKind == JsonValueKind.String
+                ? scopeElement.GetString() ?? string.Empty
+                : string.Empty;
+            var notes = root.TryGetProperty("notes", out var notesElement) && notesElement.ValueKind == JsonValueKind.String
+                ? notesElement.GetString() ?? string.Empty
+                : string.Empty;
+
+            var info = new UpdateInfo(version, code, scope, NormalizeNotes(notes));
+            return info.IsUsable ? info : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 规范化更新内容：统一换行、去掉控制字符、限制长度，避免恶意/异常响应把界面撑爆。
+    /// </summary>
+    private static string NormalizeNotes(string? notes)
+    {
+        if (string.IsNullOrWhiteSpace(notes))
+        {
+            return string.Empty;
+        }
+
+        var text = notes.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        var builder = new System.Text.StringBuilder(Math.Min(text.Length, MaxNotesLength));
+        foreach (var ch in text)
+        {
+            if (builder.Length >= MaxNotesLength)
+            {
+                break;
+            }
+            if (ch != '\n' && ch != '\t' && char.IsControl(ch))
+            {
+                continue;
+            }
+            builder.Append(ch);
+        }
+        return builder.ToString().Trim();
     }
 
     /// <summary>remote 是否比 local 新。</summary>

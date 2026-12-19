@@ -281,6 +281,7 @@ object Tr {
         "不再提示此版本" to Triple("不再提示此版本", "このバージョンを通知しない", "Skip this version"),
         "检查更新" to Triple("檢查更新", "更新を確認", "Check for updates"),
         "下载最新版" to Triple("下載最新版", "最新版をダウンロード", "Download latest"),
+        "更新内容" to Triple("更新內容", "更新内容", "What's new"),
         "版本检查已停用，请直接下载" to Triple(
             "版本檢查已停用，請直接下載",
             "バージョン確認は停止済みです。直接ダウンロードしてください",
