@@ -810,7 +810,7 @@ private fun UpdateCard(state: ReceiverState, onCheckUpdate: () -> Unit, onOpenDo
             ),
         ) {
             val latest = state.latestVersion
-            Text(if (latest != null) Tr.downloadVersion(latest) else Tr.t("打开网盘下载"))
+            Text(if (latest != null) Tr.downloadVersion(latest) else Tr.t("下载最新版"))
         }
     }
 }

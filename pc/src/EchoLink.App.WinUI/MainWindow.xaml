@@ -84,13 +84,12 @@
                             Padding="12,6" FontSize="12" FontWeight="SemiBold"
                             Foreground="{ThemeResource PositiveBrush}"
                             Visibility="{Binding HasUpdate, Converter={StaticResource BoolToVis}}" />
-                    <!-- 常驻入口：版本接口停用后，「有新版本」那条永远不会出现，
-                         没有这个按钮用户就再也点不到下载页了 -->
-                    <Button Content="网盘下载最新版" Command="{Binding OpenDownloadCommand}"
+                    <!-- 常驻入口：不依赖"发现新版本"那条提示，版本接口异常时也能下载 -->
+                    <Button Content="下载最新版" Command="{Binding OpenDownloadCommand}"
                             Background="Transparent" BorderThickness="0"
                             HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                             Padding="12,6" FontSize="12" Opacity="0.7"
-                            ToolTipService.ToolTip="打开网盘，里面有 Windows 安装包和手机 APK" />
+                            ToolTipService.ToolTip="下载 Windows 安装包和手机 APK" />
                     <Button Content="退出 EchoLink" Click="OnExitClicked"
                             Background="Transparent" BorderThickness="0"
                             HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"

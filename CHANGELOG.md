@@ -5,6 +5,58 @@
 
 ---
 
+## v0.7.9
+
+**下载地址切回新服务器**（`119.29.52.92`，80 端口），恢复正常的版本更新提示模式。
+
+### 新服务器实测
+
+| 项 | 结果 |
+| --- | --- |
+| `http://119.29.52.92/dl/android` | ✅ 200 `application/vnd.android.package-archive`，`echolink-debug.apk` 13.36 MB |
+| `http://119.29.52.92/dl/windows` | ✅ 200 `EchoLink-Setup.exe` 76 MB（直接是安装包，不再是 zip） |
+| 旧端口 `:20019` | ❌ 不通（新服务器只走 80） |
+| 版本接口 `carovo.shop/api/version.php` | ✅ 正常返回 `{"code":0,"version":"0.7.5","scope":"user"}` |
+
+### 改了什么
+
+- PC 端 `UpdateChecker.WindowsDownloadUrl` → `http://119.29.52.92/dl/windows`
+- 安卓端 `UpdateChecker.ANDROID_DOWNLOAD_URL` → `http://119.29.52.92/dl/android`
+- 删掉临时的网盘常量 `DownloadPageUrl` / `DOWNLOAD_PAGE_URL`
+- 安卓明文白名单 `network_security_config.xml`：裸 IP 换成 `119.29.52.92`
+- 两端界面文案去掉「网盘」：常驻下载入口改名「下载最新版」；版本检查停用时的提示改成「请直接下载」（含四语翻译）
+- `docs/build.md` 更新下载地址表、端口说明和白名单提醒
+
+### 保留了上一版加的常驻下载入口
+
+上一版发现「下载按钮只在发现新版本时才显示」——版本接口一旦不提示，用户就点不到下载。
+现在两端仍有常驻的「下载最新版」，不依赖版本检查结果；同时恢复了正常的：
+检查到新版本 → 侧栏/卡片出现「有新版本 x.y.z · 下载」→ 点击打开对应平台直链。
+
+### 实测
+
+- PC 构建通过，单元测试 10/10
+- 安卓构建 + 单元测试通过，APK 核对 `versionCode=40 versionName=0.7.9`
+- `EchoLink.Diagnostics update`：
+  ```
+  服务端版本：0.7.5   code=0   scope=user
+  本地版本：  0.7.9
+  判定：      已是最新（服务端版本不高于本地，不提示）
+  Windows  200  75.97 MB   application/vnd.microsoft.portable-executable
+  Android  200  13.36 MB   application/vnd.android.package-archive
+  ```
+
+### ⚠️ 需要服务端同步两件事
+
+1. **版本接口仍报 `0.7.5`**，低于当前 0.7.9 —— 所以现在不会弹出「有新版本」提示。
+   要让已装 0.7.5~0.7.8 的用户收到更新提示，需把接口的 `version` 改为 `0.7.9`。
+2. **服务器上的文件目前还是 0.7.8**（实测 APK `versionCode=39`、安装包 `ProductVersion=0.7.8`）。
+   请把本地产物上传覆盖：
+   - `artifacts/EchoLink-Setup-0.7.9.exe` → `/dl/windows`
+   - `artifacts/echolink-arm64-debug.apk` → `/dl/android`
+
+---
+
 ## v0.7.8
 
 **下载地址改到网盘**（原下载服务器到期）。版本检查接口仍然正常，保持不变。

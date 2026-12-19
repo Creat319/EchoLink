@@ -93,19 +93,20 @@ C:\Android\Sdk\platform-tools\adb.exe install -r .\artifacts\echolink-arm64-debu
 | --- | --- |
 | 代码里的版本号 | `pc/Directory.Build.props` 的 `<Version>`、`android/app/build.gradle.kts` 的 `versionName`/`versionCode` |
 | 版本接口 | `http://carovo.shop/api/version.php` 的返回值改成同一个版本号（接口由项目维护者控制） |
-| 下载地址 | 把新包传到 `http://119.29.227.224:20019/dl/windows`（PC，zip）与 `/dl/android`（APK） |
+| 下载地址 | 把新包传到 `http://119.29.52.92/dl/windows`（PC 安装包）与 `http://119.29.52.92/dl/android`（APK） |
 
-当前下载地址（v0.4.0 起）：
+当前下载地址（v0.7.9 起）：
 
 | 平台 | 地址 | 说明 |
 | --- | --- | --- |
-| PC | `http://119.29.227.224:20019/dl/windows` | 返回 `application/zip` |
-| Android | `http://119.29.227.224:20019/dl/android` | 返回 `application/vnd.android.package-archive` |
+| PC | `http://119.29.52.92/dl/windows` | 返回 `EchoLink-Setup.exe`（`application/vnd.microsoft.portable-executable`） |
+| Android | `http://119.29.52.92/dl/android` | 返回 `vnd.android.package-archive`（APK） |
 
 > ⚠️ **换下载地址时别忘了 Android 的明文白名单**：
 > `android/app/src/main/res/xml/network_security_config.xml` 里要加上新主机
-> （裸 IP 也要单列一条 `<domain>119.29.227.224</domain>`），否则 Android 9+ 会
+> （裸 IP 也要单列一条 `<domain>119.29.52.92</domain>`），否则 Android 9+ 会
 > 直接拦掉 http 请求，「立即下载」永远打不开。
+> 另外新服务器走的是 **80 端口**，旧文档里的 `:20019` 端口已不通。
 
 接口返回的版本**低于或等于**客户端时不会提示（这是刻意的：服务端回滚不该弹"有新版本"）。
 所以忘了改接口的后果是"没人收到更新提示"，而不是"所有人都被提示更新"。

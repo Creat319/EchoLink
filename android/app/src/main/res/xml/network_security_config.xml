@@ -14,7 +14,7 @@
         <domain includeSubdomains="true">carovo.shop</domain>
         <!-- 旧下载地址（留着兼容） -->
         <domain includeSubdomains="true">el.carovo.shop</domain>
-        <!-- 新下载地址：裸 IP + 端口，必须单列，否则系统会拦掉明文请求 -->
-        <domain includeSubdomains="false">119.29.227.224</domain>
+        <!-- 下载地址：裸 IP，必须单列，否则系统会拦掉明文请求 -->
+        <domain includeSubdomains="false">119.29.52.92</domain>
     </domain-config>
 </network-security-config>

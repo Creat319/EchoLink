@@ -22,15 +22,12 @@ object UpdateChecker {
     /**
      * 版本接口开关。当前**保持开启**：版本接口仍然正常。
      *
-     * 挂掉的是**下载服务器**，所以下载地址改到了网盘，见 [DOWNLOAD_PAGE_URL]。
      * 将来版本接口也停掉时改成 false：不再发请求，也不会让用户白等超时。
      */
     const val VERSION_CHECK_ENABLED = true
 
-    /** 网盘下载页（临时方案）。 */
-    const val DOWNLOAD_PAGE_URL = "https://pan.quark.cn/s/b0a941e3ec4c"
-
-    const val ANDROID_DOWNLOAD_URL = DOWNLOAD_PAGE_URL
+    /** 新服务器上的 APK 直链（80 端口）。 */
+    const val ANDROID_DOWNLOAD_URL = "http://119.29.52.92/dl/android"
 
     data class Result(
         val latestVersion: String,

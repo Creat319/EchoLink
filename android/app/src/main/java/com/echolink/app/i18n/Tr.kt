@@ -280,11 +280,11 @@ object Tr {
         "立即下载" to Triple("立即下載", "今すぐダウンロード", "Download now"),
         "不再提示此版本" to Triple("不再提示此版本", "このバージョンを通知しない", "Skip this version"),
         "检查更新" to Triple("檢查更新", "更新を確認", "Check for updates"),
-        "打开网盘下载" to Triple("開啟網盤下載", "クラウドドライブでダウンロード", "Open cloud drive"),
-        "版本检查已停用，请用网盘下载" to Triple(
-            "版本檢查已停用，請用網盤下載",
-            "バージョン確認は停止済み。クラウドドライブからダウンロードしてください",
-            "Version check is off — download from the cloud drive",
+        "下载最新版" to Triple("下載最新版", "最新版をダウンロード", "Download latest"),
+        "版本检查已停用，请直接下载" to Triple(
+            "版本檢查已停用，請直接下載",
+            "バージョン確認は停止済みです。直接ダウンロードしてください",
+            "Version check is off — download directly",
         ),
         "尚未检查" to Triple("尚未檢查", "未確認", "Not checked yet"),
         "仅展示" to Triple("僅展示", "表示のみ", "Display only"),

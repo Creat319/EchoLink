@@ -173,7 +173,7 @@ class MainActivity : ComponentActivity() {
                             if (UpdateChecker.VERSION_CHECK_ENABLED) {
                                 "检查失败（离线或服务不可用）"
                             } else {
-                                com.echolink.app.i18n.Tr.t("版本检查已停用，请用网盘下载")
+                                com.echolink.app.i18n.Tr.t("版本检查已停用，请直接下载")
                             },
                             null,
                         )
