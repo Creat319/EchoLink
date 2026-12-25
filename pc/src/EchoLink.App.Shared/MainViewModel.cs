@@ -285,6 +285,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var info = await UpdateChecker.CheckAsync();
         if (info is null)
         {
+            IsUpToDate = false;
             if (!quiet)
             {
                 // 服务器到期后版本接口已停用，别再让用户以为是"自己网络不好"
@@ -298,6 +299,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         if (UpdateChecker.IsNewer(info.Version, LocalVersion))
         {
+            IsUpToDate = false;
             _latestVersion = info.Version;
             UpdateNotesText = info.Notes;
             HasUpdate = true;
@@ -311,6 +313,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         else
         {
+            IsUpToDate = true;
             _latestVersion = string.Empty;
             HasUpdate = false;
             UpdateNotesText = string.Empty;
@@ -452,6 +455,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
         }
     }
+
+    /// <summary>最近一次检查已确认当前就是最新版；此时隐藏「下载最新版」入口。</summary>
+    public bool IsUpToDate
+    {
+        get => _isUpToDate;
+        private set
+        {
+            if (Set(ref _isUpToDate, value))
+            {
+                OnPropertyChanged(nameof(ShowDownloadButton));
+            }
+        }
+    }
+
+    /// <summary>没有确认是最新版（有新版本、尚未检查或检查失败）时保留下载入口。</summary>
+    public bool ShowDownloadButton => !IsUpToDate;
 
     // ---- 端点周期探测：低延迟提示 ----
 
@@ -1130,6 +1149,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _updateNotes = string.Empty;
     private string _latestVersion = string.Empty;
     private bool _hasUpdate;
+    private bool _isUpToDate;
     private int _selectedPageIndex;
     private string _fastEndpointHint = string.Empty;
 

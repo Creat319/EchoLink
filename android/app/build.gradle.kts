@@ -6,15 +6,15 @@ plugins {
 
 android {
     namespace = "com.echolink.app"
-    compileSdk = 35
+        compileSdk = 36
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "com.echolink.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 41
-        versionName = "0.8.0"
+        versionCode = 42
+        versionName = "0.9.0"
 
         // 四种 ABI 全打：
         // - arm64-v8a：主流手机（性能最好，Oboe 低延迟路径最完整）
@@ -51,11 +51,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
-    buildTypes {
+        buildTypes {
         debug {
             isMinifyEnabled = false
             // 调试包允许的额外日志，与 release 一致的低延迟参数。
@@ -70,20 +66,28 @@ android {
         jniLibs {
             useLegacyPackaging = false
         }
+        }
     }
-}
 
-dependencies {
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.lifecycle:lifecycle-service:2.8.7")
-    implementation("androidx.activity:activity-compose:1.9.3")
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        }
+    }
 
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
-    implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
-    implementation("androidx.compose.material3:material3")
+    dependencies {
+        implementation("androidx.core:core-ktx:1.15.0")
+        implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+        implementation("androidx.lifecycle:lifecycle-service:2.8.7")
+        implementation("androidx.activity:activity-compose:1.10.1")
+
+        implementation(platform("androidx.compose:compose-bom:2026.02.00"))
+        implementation("androidx.compose.ui:ui")
+        implementation("androidx.compose.ui:ui-graphics")
+        implementation("androidx.compose.ui:ui-tooling-preview")
+        // UI 全部使用 Mochi Compose（核心不依赖 Material3）
+        implementation("io.github.feice11:mochi-compose:0.7.0")
+        implementation("io.github.feice11:mochi-icons:0.7.0")
 
     // Oboe 通过 prefab 提供 CMake 里的 oboe::oboe 目标
     implementation("com.google.oboe:oboe:1.9.3")

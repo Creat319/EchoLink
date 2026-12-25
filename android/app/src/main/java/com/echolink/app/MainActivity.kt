@@ -25,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
 import com.echolink.app.ui.EchoLinkApp
 import com.echolink.app.ui.EchoLinkTheme
+import ui.feice.mochi.utils.mochiEnableEdgeToEdge
 
 class MainActivity : ComponentActivity() {
 
@@ -64,6 +65,8 @@ class MainActivity : ComponentActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 边到边由 Mochi 处理：状态栏 / 导航栏透明，页面骨架自己避让安全区
+        mochiEnableEdgeToEdge()
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(this)
         EchoLinkStateHolder.updateSettings(settingsStore.load())
@@ -81,7 +84,7 @@ class MainActivity : ComponentActivity() {
             var showOnboarding by remember { mutableStateOf(!settingsStore.onboardingDone()) }
 
             if (showOnboarding) {
-                EchoLinkTheme {
+                EchoLinkTheme(appearance = state.settings.appearance) {
                     OnboardingScreen(
                         initialLanguage = state.settings.language,
                         onLanguageChange = { language ->
@@ -105,7 +108,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            EchoLinkTheme {
+            EchoLinkTheme(appearance = state.settings.appearance) {
                 EchoLinkApp(
                     state = state,
                     onStart = {
@@ -207,7 +210,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                else -> EchoLinkStateHolder.setUpdate("已是最新（v$local）", null)
+                else -> EchoLinkStateHolder.setUpdate(
+                    "已是最新（v$local）",
+                    null,
+                    isLatestKnown = true,
+                )
             }
         }
     }

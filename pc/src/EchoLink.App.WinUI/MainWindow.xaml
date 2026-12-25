@@ -89,6 +89,7 @@
                             Background="Transparent" BorderThickness="0"
                             HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                             Padding="12,6" FontSize="12" Opacity="0.7"
+                            Visibility="{Binding ShowDownloadButton, Converter={StaticResource BoolToVis}}"
                             ToolTipService.ToolTip="下载 Windows 安装包和手机 APK" />
                     <Button Content="退出 EchoLink" Click="OnExitClicked"
                             Background="Transparent" BorderThickness="0"

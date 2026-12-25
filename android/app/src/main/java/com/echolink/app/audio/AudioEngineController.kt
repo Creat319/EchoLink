@@ -667,6 +667,7 @@ class AudioEngineController(
                 updateCheckText = previous.updateCheckText,
                 latestVersion = previous.latestVersion,
                 updateNotes = previous.updateNotes,
+                isLatestKnown = previous.isLatestKnown,
             ),
         )
     }

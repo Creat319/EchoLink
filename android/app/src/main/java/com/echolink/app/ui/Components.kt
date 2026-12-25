@@ -1,9 +1,7 @@
 package com.echolink.app.ui
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,113 +9,81 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
-import com.echolink.app.i18n.Tr
 import androidx.compose.ui.unit.sp
+import com.echolink.app.i18n.Tr
+import ui.feice.mochi.basic.MochiSurface
+import ui.feice.mochi.basic.MochiSwitch
+import ui.feice.mochi.basic.Text
+import ui.feice.mochi.list.MochiListDefaults
+import ui.feice.mochi.list.mochiListDivider
+import ui.feice.mochi.theme.MochiTheme
 
-@Composable
-fun SectionCard(
-    title: String,
-    modifier: Modifier = Modifier,
-    accent: Color? = null,
-    content: @Composable () -> Unit,
-) {
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(16.dp),
-    ) {
-        Column(Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (accent != null) {
-                    Box(
-                        Modifier
-                            .width(4.dp)
-                            .height(14.dp)
-                            .background(accent, RoundedCornerShape(2.dp)),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                }
-
-                Text(
-                    text = Tr.t(title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Spacer(Modifier.height(10.dp))
-            content()
-        }
-    }
-}
-
-typealias ContentBlock = @Composable () -> Unit
-
+/**
+ * 指标行：标签 + 可选说明在左，数值（等宽字体）在右。
+ * 行高密度较大，用自定义信息行承载（Mochi 文本 / 配色 + 列表分隔线），
+ * 避免 MochiListRow 的标题单行限制把英文、日文长标签截断。
+ */
 @Composable
 fun MetricRow(
     label: String,
     value: String,
-    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+    valueColor: Color = Color.Unspecified,
     hint: String? = null,
 ) {
+    val colors = MochiTheme.colorScheme
     Row(
-        Modifier
+        modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 3.dp),
+            .mochiListDivider(MochiListDefaults.RowPadding)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = Tr.t(label),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f),
-        )
-        if (hint != null) {
+        Column(Modifier.weight(1f)) {
             Text(
-                text = Tr.t(hint),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.outline,
+                text = Tr.t(label),
+                style = MochiTheme.textStyles.body,
+                color = colors.onSurface,
             )
-            Spacer(Modifier.width(6.dp))
+            if (hint != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = Tr.t(hint),
+                    style = MochiTheme.textStyles.subhead,
+                    color = colors.onSurfaceVariant,
+                )
+            }
         }
+        Spacer(Modifier.width(12.dp))
         Text(
             text = value,
-            style = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
-            color = valueColor,
+            style = MochiTheme.textStyles.body.copy(fontFamily = FontFamily.Monospace),
+            color = if (valueColor == Color.Unspecified) colors.onSurface else valueColor,
         )
     }
 }
 
 @Composable
 fun StatusPill(text: String, color: Color) {
-    Box(
-        Modifier
-            .background(color.copy(alpha = 0.18f), RoundedCornerShape(999.dp))
-            .padding(horizontal = 12.dp, vertical = 5.dp),
+    MochiSurface(
+        shape = MochiTheme.shapes.full,
+        color = color.copy(alpha = 0.18f),
+        contentColor = color,
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            style = MochiTheme.textStyles.labelLarge,
             color = color,
-            fontWeight = FontWeight.SemiBold,
         )
     }
 }
@@ -132,9 +98,10 @@ fun WaterSparkline(
     targetMs: Float,
     modifier: Modifier = Modifier,
 ) {
-    val lineColor = MaterialTheme.colorScheme.primary
-    val targetColor = MaterialTheme.colorScheme.tertiary
-    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+    val colors = MochiTheme.colorScheme
+    val lineColor = colors.primary
+    val targetColor = colors.tertiary
+    val gridColor = colors.outline.copy(alpha = 0.35f)
 
     val maxValue = maxOf(
         targetMs * 2f,
@@ -178,22 +145,21 @@ fun WaterSparkline(
     ) {
         Text(
             text = "0 ms",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.outline,
-            fontSize = 10.sp,
+            style = MochiTheme.textStyles.labelSmall.copy(fontSize = 10.sp),
+            color = colors.outline,
         )
         Text(
             text = "满量程 ${"%.0f".format(maxValue)} ms",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.outline,
-            fontSize = 10.sp,
+            style = MochiTheme.textStyles.labelSmall.copy(fontSize = 10.sp),
+            color = colors.outline,
         )
     }
 }
+
 /**
  * 带说明文字的开关行。
  *
- * 设置页里那些"改了会发生什么"的选项都用它：标题 + 一行解释 + 开关。
+ * 设置页里那些“改了会发生什么”的选项都用它：标题 + 一行解释 + 开关。
  * 解释文字比标题重要得多——比如「关闭后就没有回声消除了」这种后果，
  * 只写标题用户根本不知道自己关掉的是什么。
  */
@@ -205,25 +171,33 @@ fun ToggleRow(
     enabled: Boolean,
     onChange: (Boolean) -> Unit,
 ) {
+    val colors = MochiTheme.colorScheme
     Row(
-        verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(if (enabled) 1f else 0.45f)
-            .padding(vertical = 4.dp),
+            .mochiListDivider(MochiListDefaults.RowPadding)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .alpha(if (enabled) 1f else 0.45f),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text(
                 text = Tr.t(label),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MochiTheme.textStyles.body,
+                color = colors.onSurface,
             )
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = Tr.t(hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MochiTheme.textStyles.subhead,
+                color = colors.onSurfaceVariant,
             )
         }
-
-        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
+        Spacer(Modifier.width(12.dp))
+        MochiSwitch(
+            checked = checked,
+            onCheckedChange = onChange,
+            enabled = enabled,
+        )
     }
 }

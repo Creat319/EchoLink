@@ -15,6 +15,19 @@ enum class LinkPhase {
     FAULT,
 }
 
+/** 应用外观：跟随系统 / 浅色 / 深色。默认跟随系统。 */
+enum class AppearanceMode(val id: String) {
+    SYSTEM("system"),
+    LIGHT("light"),
+    DARK("dark"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): AppearanceMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: SYSTEM
+    }
+}
+
 data class ReceiverSettings(
     val port: Int = Protocol.DEFAULT_AUDIO_PORT,
     val requestExclusive: Boolean = true,
@@ -51,6 +64,9 @@ data class ReceiverSettings(
 
     /** 界面语言（引导第一页可选，之后在设置里也能改）。 */
     val language: AppLanguage = AppLanguage.ZH_CN,
+
+    /** 外观模式（跟随系统 / 浅色 / 深色）。 */
+    val appearance: AppearanceMode = AppearanceMode.SYSTEM,
 )
 
 /** UI 唯一的状态源。由 AudioEngineController 覆盖写，Activity 只读。 */
@@ -96,6 +112,8 @@ data class ReceiverState(
     val latestVersion: String? = null,
     /** 新版本的「更新内容」，随版本检查结果一起放在这里，设置页常驻显示。 */
     val updateNotes: String = "",
+    /** 是否已确认当前就是最新版（此时不再显示「下载最新版」按钮）。 */
+    val isLatestKnown: Boolean = false,
 ) {
     val isRunning: Boolean get() = phase != LinkPhase.STOPPED
     val targetWaterFrames: Long get() = engine.targetWaterFrames
@@ -125,11 +143,17 @@ object EchoLinkStateHolder {
     }
 
     /** 版本自检结果（Activity 在 IO 线程查完写回）。 */
-    fun setUpdate(text: String, latestVersion: String?, latestNotes: String = "") {
+    fun setUpdate(
+        text: String,
+        latestVersion: String?,
+        latestNotes: String = "",
+        isLatestKnown: Boolean = false,
+    ) {
         mutable.value = mutable.value.copy(
             updateCheckText = text,
             latestVersion = latestVersion,
             updateNotes = latestNotes,
+            isLatestKnown = isLatestKnown,
         )
     }
 }
