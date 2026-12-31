@@ -286,6 +286,15 @@
                             <StackPanel>
                                 <TextBlock Text="手机地址" Style="{StaticResource SectionTitle}" />
 
+                                <TextBlock Text="连接方式" Style="{StaticResource FieldLabel}" Margin="0,0,0,6" />
+                                <ComboBox SelectedIndex="{Binding TransportModeIndex, UpdateSourceTrigger=PropertyChanged}"
+                                          Margin="0,0,0,8">
+                                    <ComboBoxItem Content="USB 低延迟" />
+                                    <ComboBoxItem Content="Wi-Fi 无线" />
+                                </ComboBox>
+                                <TextBlock Text="{Binding TransportHint}" Style="{StaticResource AppSubtitle}"
+                                           TextWrapping="Wrap" Margin="0,0,0,12" />
+
                                 <RadioButton Content="自动发现（USB 网络共享 / 同一局域网）"
                                              GroupName="targetMode"
                                              IsChecked="{Binding AutoDiscover}"
@@ -321,7 +330,14 @@
                                            FontSize="11"
                                            Foreground="{StaticResource BrandGreen}"
                                            Margin="0,0,0,10"
-                                           Visibility="{Binding HasLanScanResult, Converter={StaticResource BoolToVisibility}}" />
+                                            Visibility="{Binding HasLanScanResult, Converter={StaticResource BoolToVisibility}}" />
+                                <ItemsControl ItemsSource="{Binding FoundPhones}" Margin="0,0,0,8">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Button Content="{Binding}" Command="{Binding DataContext.SelectPhoneCommand, RelativeSource={RelativeSource FindAncestor, AncestorType=ItemsControl}}" CommandParameter="{Binding}" HorizontalAlignment="Stretch" Margin="0,2" />
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
 
                                 <Grid Margin="0,0,0,10">
                                     <Grid.ColumnDefinitions>
@@ -661,6 +677,84 @@
                              Padding="0" />
                 </Grid>
             </Border>
+        </Grid>
+
+        <!-- 首次启动引导：先确认手机端是否已安装，再给安装方法 / 使用教程 -->
+        <Grid Grid.ColumnSpan="2" Panel.ZIndex="100"
+              Background="{StaticResource AppBackground}"
+              Visibility="{Binding ShowOnboarding, Converter={StaticResource BoolToVisibility}}">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <Border MaxWidth="660" Margin="32" Padding="36"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                        Background="{StaticResource AppCardBackground}"
+                        BorderBrush="{StaticResource AppCardBorder}" BorderThickness="1"
+                        CornerRadius="16">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Image Source="Assets/logo.png" Width="32" Height="32" />
+                            <TextBlock Text="EchoLink" Style="{StaticResource AppTitle}"
+                                       Margin="10,0,0,0" VerticalAlignment="Center" />
+                        </StackPanel>
+
+                        <!-- 第 1 步：先问手机端装没装 -->
+                        <StackPanel Visibility="{Binding OnboardingAskVisible, Converter={StaticResource BoolToVisibility}}">
+                            <TextBlock Text="先确认一下" FontSize="24" FontWeight="SemiBold"
+                                       Foreground="{StaticResource AppBody}" Margin="0,26,0,8" />
+                            <TextBlock Text="你已经在手机上安装 EchoLink 了吗？" FontSize="17" FontWeight="SemiBold"
+                                       Foreground="{StaticResource AppBody}" Margin="0,0,0,8" TextWrapping="Wrap" />
+                            <TextBlock Text="EchoLink 需要电脑和手机两端一起用。" FontSize="14"
+                                       Foreground="{StaticResource AppMuted}" Margin="0,0,0,24" TextWrapping="Wrap" />
+                            <Button Content="已安装，继续" Command="{Binding OnboardingInstalledCommand}"
+                                    HorizontalAlignment="Stretch" Padding="18,12" FontSize="14" />
+                            <Button Content="还没安装，看安装方法" Command="{Binding OnboardingNotInstalledCommand}"
+                                    HorizontalAlignment="Stretch" Padding="18,12" FontSize="14" Margin="0,10,0,0"
+                                    Background="Transparent" BorderBrush="{StaticResource AppCardBorder}"
+                                    BorderThickness="1" Foreground="{StaticResource AppBody}" />
+                        </StackPanel>
+
+                        <!-- 第 2 步：没有手机端 -> 下载 / 安装方法 -->
+                        <StackPanel Visibility="{Binding OnboardingInstallVisible, Converter={StaticResource BoolToVisibility}}">
+                            <TextBlock Text="先安装手机端" FontSize="24" FontWeight="SemiBold"
+                                       Foreground="{StaticResource AppBody}" Margin="0,26,0,8" />
+                            <TextBlock Text="在手机上装好 EchoLink，再回来继续。" FontSize="14"
+                                       Foreground="{StaticResource AppMuted}" Margin="0,0,0,20" TextWrapping="Wrap" />
+                            <TextBlock Text="1. 点下面的「下载手机端」" FontSize="14"
+                                       Foreground="{StaticResource AppBody}" Margin="0,0,0,10" TextWrapping="Wrap" />
+                            <TextBlock Text="2. 在手机上安装并打开 EchoLink" FontSize="14"
+                                       Foreground="{StaticResource AppBody}" Margin="0,0,0,10" TextWrapping="Wrap" />
+                            <TextBlock Text="3. 装好后回来点「已安装，继续」" FontSize="14"
+                                       Foreground="{StaticResource AppBody}" Margin="0,0,0,24" TextWrapping="Wrap" />
+                            <Button Content="下载手机端" Command="{Binding OnboardingDownloadPhoneCommand}"
+                                    HorizontalAlignment="Stretch" Padding="18,12" FontSize="14" />
+                            <Button Content="已安装，继续" Command="{Binding OnboardingInstalledCommand}"
+                                    HorizontalAlignment="Stretch" Padding="18,12" FontSize="14" Margin="0,10,0,0" />
+                            <Button Content="返回" Command="{Binding OnboardingBackCommand}"
+                                    HorizontalAlignment="Left" Padding="10,6" FontSize="12" Margin="0,8,0,0"
+                                    Background="Transparent" BorderThickness="0"
+                                    Foreground="{StaticResource AppMuted}" />
+                        </StackPanel>
+
+                        <!-- 第 3 步：三步使用教程 -->
+                        <StackPanel Visibility="{Binding OnboardingGuideVisible, Converter={StaticResource BoolToVisibility}}">
+                            <TextBlock Text="使用教程" FontSize="24" FontWeight="SemiBold"
+                                       Foreground="{StaticResource AppBody}" Margin="0,26,0,18" />
+                            <TextBlock Text="1. 手机打开 EchoLink，点「开始接收」" FontSize="14"
+                                       Foreground="{StaticResource AppBody}" Margin="0,0,0,12" TextWrapping="Wrap" />
+                            <TextBlock Text="2. 用数据线连接电脑，在手机通知栏打开「USB 网络共享」（也可以两端连同一个 Wi-Fi）"
+                                       FontSize="14" Foreground="{StaticResource AppBody}" Margin="0,0,0,12" TextWrapping="Wrap" />
+                            <TextBlock Text="3. 在电脑上选择手机地址，点「启动」——电脑的声音会从手机播放"
+                                       FontSize="14" Foreground="{StaticResource AppBody}" Margin="0,0,0,24" TextWrapping="Wrap" />
+                            <Button Content="开始使用" Command="{Binding OnboardingFinishCommand}"
+                                    HorizontalAlignment="Stretch" Padding="18,12" FontSize="14" />
+                        </StackPanel>
+
+                        <Button Content="跳过引导" Command="{Binding OnboardingSkipCommand}"
+                                HorizontalAlignment="Center" Padding="10,6" FontSize="12" Margin="0,16,0,0"
+                                Background="Transparent" BorderThickness="0"
+                                Foreground="{StaticResource AppMuted}" />
+                    </StackPanel>
+                </Border>
+            </ScrollViewer>
         </Grid>
     </Grid>
 </Window>

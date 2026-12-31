@@ -22,11 +22,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.echolink.app.AppearanceMode
+import com.echolink.app.AppearanceMaterial
 import com.echolink.app.FeatureFlags
 import com.echolink.app.LinkPhase
 import com.echolink.app.ReceiverSettings
@@ -58,6 +60,7 @@ import ui.feice.mochi.list.mochiListDivider
 import ui.feice.mochi.navigation.MochiLazyLargeTitleScaffold
 import ui.feice.mochi.navigation.MochiTabScaffold
 import ui.feice.mochi.navigation.rememberMochiTabScaffoldState
+import ui.feice.mochi.picker.MochiSeedPalette
 import ui.feice.mochi.theme.MochiTheme
 import java.util.Locale
 
@@ -244,13 +247,78 @@ private fun HomeTab(
             item(key = "beep") { BeepConfirmSection(onConfirmBeep) }
         }
 
-        item(key = "water") { WaterSection(state) }
-        item(key = "stream") { StreamSection(state) }
-        item(key = "network") { NetworkSection(state) }
-        item(key = "stability") { StabilitySection(state) }
+        item(key = "quick-status") { QuickStatusSection(state) }
+        item(key = "diagnostics") { DiagnosticsSection(state) }
+    }
+}
 
-        if (state.paramWarnings.isNotEmpty()) {
-            item(key = "warnings") { WarningSection(state) }
+@Composable
+private fun QuickStatusSection(state: ReceiverState) {
+    val colors = MochiTheme.colorScheme
+    val networkOk = state.network.lastArrivalAgeMs < 1000
+    val detail = when {
+        !state.isRunning -> Tr.t("点“开始接收”，再在电脑端点“启动”。")
+        !networkOk -> Tr.t("等待电脑发送音频。确认 PC 端已启动并选中这台手机。")
+        state.network.stallEvents > 0 -> Tr.t("网络出现停顿。优先改用 USB 网络共享。")
+        state.engine.underrunEvents > 0 -> Tr.t("播放发生欠载。先试 USB；Wi-Fi 下可提高缓冲。")
+        else -> Tr.t("音频链路正常。")
+    }
+    MochiListSection(header = Tr.t("快速状态")) {
+        MetricRow(
+            label = Tr.t("网络"),
+            value = if (networkOk) Tr.t("已连接") else Tr.t("未连接"),
+            valueColor = if (networkOk) colors.secondary else colors.tertiary,
+            hint = if (networkOk) {
+                state.network.senderAddress ?: Tr.t("收到电脑数据")
+            } else {
+                Tr.t("确认 PC 已启动并选择手机")
+            },
+        )
+        MetricRow(
+            label = Tr.t("播放"),
+            value = if (networkOk && state.isRunning) Tr.t("运行中") else Tr.t("待机"),
+            valueColor = if (networkOk && state.isRunning) colors.secondary else colors.onSurfaceVariant,
+            hint = Tr.t("输出延迟") + "  ·  " + String.format(Locale.US, "%.1f ms", state.engine.latencyMs),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            Text(
+                text = detail,
+                style = MochiTheme.textStyles.subhead,
+                color = colors.onSurfaceVariant,
+            )
+            if (state.network.packetsMalformed > 0) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = Tr.t("收到不兼容数据：请更新 PC 和手机端到相同版本。"),
+                    style = MochiTheme.textStyles.footnote,
+                    color = colors.error,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsSection(state: ReceiverState) {
+    var expanded by remember { mutableStateOf(false) }
+    val colors = MochiTheme.colorScheme
+    MochiListSection(header = Tr.t("诊断")) {
+        MochiListRow(
+            title = if (expanded) Tr.t("收起诊断数据") else Tr.t("查看诊断数据"),
+            subtitle = Tr.t("水位、网络、缓冲和稳定性"),
+            onClick = { expanded = !expanded },
+            chevron = true,
+        )
+        if (expanded) {
+            WaterSection(state)
+            StreamSection(state)
+            NetworkSection(state)
+            StabilitySection(state)
+            if (state.paramWarnings.isNotEmpty()) WarningSection(state)
         }
     }
 }
@@ -272,7 +340,7 @@ private fun SettingsTab(
     }
 }
 
-/** 外观：跟随系统 / 浅色 / 深色。改动立即生效并持久化。 */
+/** 外观：深浅色、材质与主题色。改动立即生效并持久化。 */
 @Composable
 private fun AppearanceSection(
     state: ReceiverState,
@@ -280,11 +348,24 @@ private fun AppearanceSection(
 ) {
     val colors = MochiTheme.colorScheme
     val modes = persistentListOf(Tr.t("跟随系统"), Tr.t("浅色"), Tr.t("深色"))
+    val materials = persistentListOf(Tr.t("纯色"), Tr.t("毛玻璃"), Tr.t("液态玻璃"))
+    val seedColors = remember {
+        persistentListOf(
+            Color(0xFF64D2FF), // EchoLink 天青（默认）
+            Color(0xFF3C7D8C),
+            Color(0xFF4A6FA5),
+            Color(0xFF6750A4),
+            Color(0xFFB0507A),
+            Color(0xFFD97757),
+            Color(0xFFC08A2B),
+        )
+    }
 
     MochiListSection(header = Tr.t("外观")) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .mochiListDivider(MochiListDefaults.RowPadding)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Text(
@@ -293,19 +374,72 @@ private fun AppearanceSection(
                 color = colors.onSurface,
             )
             Spacer(Modifier.height(8.dp))
-            MochiSegmentedControl(
-                selectedIndex = state.settings.appearance.ordinal,
-                onSelect = { index ->
-                    AppearanceMode.entries.getOrNull(index)?.let { mode ->
-                        onSettingsChange(state.settings.copy(appearance = mode))
-                    }
-                },
-                items = modes,
-                modifier = Modifier.fillMaxWidth(),
-            )
+                MochiSegmentedControl(
+                    selectedIndex = state.settings.appearance.ordinal,
+                    onSelect = { index ->
+                        AppearanceMode.entries.getOrNull(index)?.let { mode ->
+                            onSettingsChange(state.settings.copy(appearance = mode))
+                        }
+                    },
+                    items = modes,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .mochiListDivider(MochiListDefaults.RowPadding)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                Text(
+                    text = Tr.t("材质"),
+                    style = MochiTheme.textStyles.body,
+                    color = colors.onSurface,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = Tr.t("液态玻璃完整效果需要 Android 13+；旧系统会自动降级。"),
+                    style = MochiTheme.textStyles.footnote,
+                    color = colors.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                MochiSegmentedControl(
+                    selectedIndex = state.settings.material.ordinal,
+                    onSelect = { index ->
+                        AppearanceMaterial.entries.getOrNull(index)?.let { material ->
+                            onSettingsChange(state.settings.copy(material = material))
+                        }
+                    },
+                    items = materials,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                Text(
+                    text = Tr.t("主题色"),
+                    style = MochiTheme.textStyles.body,
+                    color = colors.onSurface,
+                )
+                Spacer(Modifier.height(10.dp))
+                MochiSeedPalette(
+                    selected = Color(state.settings.themeColor),
+                    onSelect = { picked ->
+                        val argb = (picked.toArgb().toLong() and 0xFFFFFFFFL) or 0xFF000000L
+                        onSettingsChange(state.settings.copy(themeColor = argb))
+                    },
+                    seeds = seedColors,
+                    custom = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
-}
 
 /** 日志：单独一页，别和指标抢地方。 */
 @Composable
@@ -586,7 +720,7 @@ private fun StreamSection(state: ReceiverState) {
 
 @Composable
 private fun NetworkSection(state: ReceiverState) {
-    val net = state.network
+        val net = state.network
     val colors = MochiTheme.colorScheme
 
     MochiListSection(header = LocalStrings.current.sectionNetwork) {
@@ -611,7 +745,7 @@ private fun NetworkSection(state: ReceiverState) {
             Tr.stallLabel(),
             Tr.stallValue(net.stallEvents, net.stallMaxMs),
             valueColor = if (net.stallEvents > 0) colors.error else colors.onSurface,
-            hint = if (net.stallEvents > 0) Tr.stallAdvice() else null,
+            hint = if (net.stallEvents > 0) Tr.t("优先改用 USB 网络共享；Wi-Fi 热点请尝试 2.4 GHz。") else null,
         )
         MetricRow(Tr.catchUpLabel(), Tr.catchUpValue(net.catchUpEvents))
         MetricRow(

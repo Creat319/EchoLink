@@ -56,9 +56,22 @@ interface Strings {
     val connectWaiting: String
     val connectDetected: String
     val connectNextBlocked: String
-    val connectSkipHint: String
-    val connectInterfacesLabel: String
-    val connectManualContinue: String
+        val connectSkipHint: String
+        val connectInterfacesLabel: String
+        val connectManualContinue: String
+
+        // ---- 精简引导：先确认另一端，再给安装方法 / 使用教程 ----
+        val askOtherTitle: String
+        val askOtherBody: String
+        val askInstalled: String
+        val askNotInstalled: String
+        val installTitle: String
+        val installBody: String
+        val installSteps: List<String>
+        val installDownload: String
+        val installDone: String
+        val guideTitle: String
+        val guideSteps: List<String>
 
     // ---- 主界面 ----
     val appTitle: String
@@ -124,8 +137,28 @@ object ZhCn : Strings {
     override val connectDetected = "已检测到 USB 网络共享，可以继续"
     override val connectNextBlocked = "连接成功后才能点「下一步」"
     override val connectSkipHint = "也可以先跳过，这些步骤之后还能在电脑端界面上看到。"
-    override val connectInterfacesLabel = "当前网卡"
-    override val connectManualContinue = "检测不到？手动继续"
+        override val connectInterfacesLabel = "当前网卡"
+        override val connectManualContinue = "检测不到？手动继续"
+
+        override val askOtherTitle = "电脑端装好了吗？"
+        override val askOtherBody = "EchoLink 需要手机和电脑两端一起用。"
+        override val askInstalled = "已安装，下一步"
+        override val askNotInstalled = "还没安装，看安装方法"
+        override val installTitle = "先安装电脑端"
+        override val installBody = "在电脑上装好 EchoLink，再回来继续。"
+        override val installSteps = listOf(
+            "点下面的「下载电脑端」",
+            "在电脑上运行安装包，完成安装",
+            "回到这里，点「已安装，继续」",
+        )
+        override val installDownload = "下载电脑端"
+        override val installDone = "已安装，继续"
+        override val guideTitle = "使用教程"
+        override val guideSteps = listOf(
+            "手机打开 EchoLink，点「开始接收」",
+            "用数据线连接电脑，在手机通知栏打开「USB 网络共享」（或让两端连同一个 Wi-Fi）",
+            "在电脑上选择手机地址，点「启动」，电脑的声音就会从手机播放",
+        )
 
     override val appTitle = "EchoLink"
     override val btnStartReceive = "开始接收"
@@ -190,8 +223,28 @@ object ZhTw : Strings {
     override val connectDetected = "已偵測到 USB 網路共用，可以繼續"
     override val connectNextBlocked = "連線成功後才能點「下一步」"
     override val connectSkipHint = "也可以先跳過，這些步驟之後還能在電腦端介面上看到。"
-    override val connectInterfacesLabel = "目前網卡"
-    override val connectManualContinue = "偵測不到？手動繼續"
+        override val connectInterfacesLabel = "目前網卡"
+        override val connectManualContinue = "偵測不到？手動繼續"
+
+        override val askOtherTitle = "電腦端裝好了嗎？"
+        override val askOtherBody = "EchoLink 需要手機和電腦兩端一起用。"
+        override val askInstalled = "已安裝，下一步"
+        override val askNotInstalled = "還沒安裝，看安裝方法"
+        override val installTitle = "先安裝電腦端"
+        override val installBody = "在電腦上裝好 EchoLink，再回來繼續。"
+        override val installSteps = listOf(
+            "點下面的「下載電腦端」",
+            "在電腦上執行安裝包，完成安裝",
+            "回到這裡，點「已安裝，繼續」",
+        )
+        override val installDownload = "下載電腦端"
+        override val installDone = "已安裝，繼續"
+        override val guideTitle = "使用教學"
+        override val guideSteps = listOf(
+            "手機開啟 EchoLink，點「開始接收」",
+            "用傳輸線連接電腦，在手機通知欄開啟「USB 網路共用」（或讓兩端連同一個 Wi-Fi）",
+            "在電腦上選擇手機位址，點「啟動」，電腦的聲音就會從手機播放",
+        )
 
     override val appTitle = "EchoLink"
     override val btnStartReceive = "開始接收"
@@ -256,8 +309,28 @@ object Ja : Strings {
     override val connectDetected = "USB テザリングを検出しました。続行できます"
     override val connectNextBlocked = "接続が成功すると「次へ」を押せます"
     override val connectSkipHint = "スキップしても、この手順は PC 側の画面でいつでも確認できます。"
-    override val connectInterfacesLabel = "現在のインターフェース"
-    override val connectManualContinue = "検出されない場合は手動で続行"
+        override val connectInterfacesLabel = "現在のインターフェース"
+        override val connectManualContinue = "検出されない場合は手動で続行"
+
+        override val askOtherTitle = "PC 側はインストール済みですか？"
+        override val askOtherBody = "EchoLink はスマホと PC の両方で使います。"
+        override val askInstalled = "インストール済み、次へ"
+        override val askNotInstalled = "未インストール、手順を見る"
+        override val installTitle = "先に PC 側をインストール"
+        override val installBody = "PC に EchoLink をインストールしてから戻ってください。"
+        override val installSteps = listOf(
+            "下の「PC 版をダウンロード」をタップ",
+            "PC でインストーラーを実行してインストール",
+            "戻って「インストール済み、続ける」をタップ",
+        )
+        override val installDownload = "PC 版をダウンロード"
+        override val installDone = "インストール済み、続ける"
+        override val guideTitle = "使い方"
+        override val guideSteps = listOf(
+            "スマホで EchoLink を開き「受信開始」をタップ",
+            "USB ケーブルで PC と接続し、スマホの通知から「USB テザリング」をオン（同じ Wi-Fi でも可）",
+            "PC でスマホのアドレスを選び「起動」を押すと、PC の音がスマホから流れます",
+        )
 
     override val appTitle = "EchoLink"
     override val btnStartReceive = "受信開始"
@@ -322,8 +395,28 @@ object En : Strings {
     override val connectDetected = "USB tethering detected — you can continue"
     override val connectNextBlocked = "\"Next\" becomes available once connected"
     override val connectSkipHint = "You can also skip this; the same steps are shown on the PC side."
-    override val connectInterfacesLabel = "Interfaces"
-    override val connectManualContinue = "Not detected? Continue anyway"
+        override val connectInterfacesLabel = "Interfaces"
+        override val connectManualContinue = "Not detected? Continue anyway"
+
+        override val askOtherTitle = "Is EchoLink installed on your PC?"
+        override val askOtherBody = "EchoLink needs both the phone and the PC app."
+        override val askInstalled = "Installed, continue"
+        override val askNotInstalled = "Not installed, show me how"
+        override val installTitle = "Install the PC app first"
+        override val installBody = "Install EchoLink on your PC, then come back here."
+        override val installSteps = listOf(
+            "Click “Download for PC” below",
+            "Run the installer on your PC",
+            "Come back and click “Installed, continue”",
+        )
+        override val installDownload = "Download for PC"
+        override val installDone = "Installed, continue"
+        override val guideTitle = "How to use"
+        override val guideSteps = listOf(
+            "Open EchoLink on the phone and tap “Start receiving”",
+            "Connect the phone by USB and turn on “USB tethering” in the phone's notification shade (or use the same Wi-Fi on both)",
+            "On the PC pick the phone's address and click “Start” — PC audio now plays from the phone",
+        )
 
     override val appTitle = "EchoLink"
     override val btnStartReceive = "Start receiving"

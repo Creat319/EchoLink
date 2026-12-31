@@ -105,7 +105,8 @@ object Protocol {
             if (command != CONTROL_SET_GAIN) {
                 null
             } else {
-                buffer.getFloat(HEADER_BYTES + 4).coerceIn(0.0f, 2.0f)
+                // NaN 经过 coerceIn 仍是 NaN，会永久污染原生增益斜坡。
+                buffer.getFloat(HEADER_BYTES + 4).takeIf { it.isFinite() }?.coerceIn(0.0f, 2.0f)
             }
         } finally {
             buffer.order(order)

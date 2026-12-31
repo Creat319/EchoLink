@@ -1,143 +1,144 @@
+using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.InteropServices;
 
 namespace EchoLink.Core.Audio;
 
-/// <summary>
-/// 设备混音格式 → 立体声 float（交错）转换，含声道下混。
-/// 这是热路径代码：不分配、不抛异常、无分支外的边界检查。
-/// </summary>
+/// <summary>设备混音格式 ↔ 交错立体声 float。声道矩阵只在打开设备时构建。</summary>
 public static class SampleConverter
 {
-    /// <summary>
-    /// 把 <paramref name="frames"/> 帧原始设备数据转成交错立体声 float。
-    /// <paramref name="destination"/> 需要至少 frames*2 个 float。
-    /// </summary>
-    /// <returns>实际写入的帧数（等于 frames，除非格式不支持）</returns>
+    /// <summary>转换缓冲中可用的完整帧，返回实际写入的帧数。</summary>
     public static int ToStereoFloat(DeviceFormat format, ReadOnlySpan<byte> source, int frames, Span<float> destination)
     {
-        if (format.Encoding == SampleEncoding.Unsupported || format.Channels <= 0)
+        if (format.Encoding == SampleEncoding.Unsupported || frames <= 0)
         {
             return 0;
         }
 
-        var required = frames * format.BlockAlign;
-        if (source.Length < required || destination.Length < frames * 2)
-        {
-            frames = Math.Min(frames, Math.Min(source.Length / Math.Max(1, format.BlockAlign), destination.Length / 2));
-            if (frames <= 0)
-            {
-                return 0;
-            }
-        }
-
-        // 常见快路径：float32 立体声
-        if (format.Encoding == SampleEncoding.Float32 && format.Channels == 2)
+        frames = Math.Min(frames, Math.Min(source.Length / format.BlockAlign, destination.Length / 2));
+        if (format.Encoding == SampleEncoding.Float32 && format.IsStereo)
         {
             var floats = MemoryMarshal.Cast<byte, float>(source[..(frames * 8)]);
-            for (var i = 0; i < frames; i++)
+            for (var i = 0; i < floats.Length; i++)
             {
-                destination[i * 2] = floats[i * 2];
-                destination[i * 2 + 1] = floats[i * 2 + 1];
+                // 防止单个 NaN/Inf 污染整个重采样窗口和电平表；有限值保留浮点余量。
+                destination[i] = FiniteOrZero(floats[i]);
             }
 
             return frames;
         }
 
-        if (format.Encoding == SampleEncoding.Pcm16 && format.Channels == 2)
+        if (format.Encoding == SampleEncoding.Pcm16 && format.IsStereo)
         {
             var pcm = MemoryMarshal.Cast<byte, short>(source[..(frames * 4)]);
-            const float scale = 1f / 32768f;
-            for (var i = 0; i < frames; i++)
+            for (var i = 0; i < pcm.Length; i++)
             {
-                destination[i * 2] = pcm[i * 2] * scale;
-                destination[i * 2 + 1] = pcm[i * 2 + 1] * scale;
+                destination[i] = pcm[i] / 32768f;
             }
 
             return frames;
         }
 
         var bytesPerSample = format.BitsPerSample / 8;
+        var matrix = format.Downmix;
         for (var i = 0; i < frames; i++)
         {
-            var frameOffset = i * format.BlockAlign;
-            float left;
-            float right;
-
-            switch (format.Channels)
+            var offset = i * format.BlockAlign;
+            float left, right;
+            if (format.Channels <= 2)
             {
-                case 1:
-                    left = right = ReadSample(format, source, frameOffset);
-                    break;
-                case 2:
-                    left = ReadSample(format, source, frameOffset);
-                    right = ReadSample(format, source, frameOffset + bytesPerSample);
-                    break;
-                default:
-                    MixSurround(format, source, frameOffset, bytesPerSample, out left, out right);
-                    break;
+                left = ReadSample(format, source, offset);
+                right = format.IsStereo ? ReadSample(format, source, offset + bytesPerSample) : left;
+            }
+            else
+            {
+                left = right = 0;
+                foreach (var (l, r) in matrix)
+                {
+                    var sample = ReadSample(format, source, offset);
+                    left += sample * l;
+                    right += sample * r;
+                    offset += bytesPerSample;
+                }
             }
 
-            destination[i * 2] = Clamp(left);
-            destination[i * 2 + 1] = Clamp(right);
+            destination[i * 2] = Math.Clamp(left, -1f, 1f);
+            destination[i * 2 + 1] = Math.Clamp(right, -1f, 1f);
         }
 
         return frames;
     }
 
-    /// <summary>
-    /// 交错立体声 float → 设备格式字节。用于保活流写入测试音/点击声（必须与设备格式一致才能被环回抓到）。
-    /// </summary>
+    /// <summary>诊断音写到前置左右声道，单声道取平均，其他声道不重复放大。</summary>
     public static int FromStereoFloat(DeviceFormat format, ReadOnlySpan<float> source, int frames, Span<byte> destination)
     {
-        if (format.Encoding is not (SampleEncoding.Float32 or SampleEncoding.Pcm16 or SampleEncoding.Pcm32)
-            || format.Channels != 2)
+        if (format.Encoding == SampleEncoding.Unsupported || frames <= 0 || frames > source.Length / 2
+            || frames > destination.Length / format.BlockAlign)
         {
             return 0;
         }
 
-        var needed = frames * format.BlockAlign;
-        if (destination.Length < needed)
+        if (format.Channels > 2)
         {
-            return 0;
+            destination[..(frames * format.BlockAlign)].Fill(SilenceByte(format));
         }
 
-        switch (format.Encoding)
+        for (var i = 0; i < frames; i++)
         {
-            case SampleEncoding.Float32:
+            var frame = destination[(i * format.BlockAlign)..];
+            var left = FiniteOrZero(source[i * 2]);
+            var right = FiniteOrZero(source[i * 2 + 1]);
+            if (format.Channels == 1)
             {
-                var floats = MemoryMarshal.Cast<byte, float>(destination[..(frames * 8)]);
-                for (var i = 0; i < frames * 2; i++)
-                {
-                    floats[i] = source[i];
-                }
-
-                break;
+                WriteSample(format, frame, (left + right) * 0.5f);
             }
-
-            case SampleEncoding.Pcm16:
+            else
             {
-                var pcm = MemoryMarshal.Cast<byte, short>(destination[..(frames * 4)]);
-                for (var i = 0; i < frames * 2; i++)
-                {
-                    pcm[i] = (short)Math.Clamp(source[i] * 32767f, short.MinValue, short.MaxValue);
-                }
-
-                break;
-            }
-
-            case SampleEncoding.Pcm32:
-            {
-                var pcm = MemoryMarshal.Cast<byte, int>(destination[..(frames * 8)]);
-                for (var i = 0; i < frames * 2; i++)
-                {
-                    pcm[i] = (int)Math.Clamp((double)source[i] * 2147483647d, int.MinValue, int.MaxValue);
-                }
-
-                break;
+                WriteSample(format, frame, left);
+                WriteSample(format, frame[(format.BitsPerSample / 8)..], right);
             }
         }
 
         return frames;
+    }
+
+    internal static byte SilenceByte(DeviceFormat format) => format.Encoding == SampleEncoding.Pcm8 ? (byte)128 : (byte)0;
+
+    private static float FiniteOrZero(float value) => float.IsFinite(value) ? value : 0f;
+
+    // 解码除以 32768；反向使用相同标度并舍入，避免所有非零 PCM16 样本都损失 1 LSB。
+    internal static short ToPcm16(float value)
+        => (short)Math.Clamp(MathF.Round(FiniteOrZero(value) * 32768f), short.MinValue, short.MaxValue);
+
+    private static void WriteSample(DeviceFormat format, Span<byte> output, float value)
+    {
+        if (format.Encoding == SampleEncoding.Float32)
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(output, value);
+            return;
+        }
+
+        // WAVEFORMATEXTENSIBLE: 有效位在容器内左对齐（含 24-in-32）。
+        var scale = 1L << (format.ValidBits - 1);
+        var pcm = (int)Math.Clamp(Math.Round((double)value * scale), -scale, scale - 1)
+                  << (format.BitsPerSample - format.ValidBits);
+        switch (format.Encoding)
+        {
+            case SampleEncoding.Pcm8:
+                output[0] = (byte)(pcm + 128);
+                break;
+            case SampleEncoding.Pcm16:
+                BinaryPrimitives.WriteInt16LittleEndian(output, (short)pcm);
+                break;
+            case SampleEncoding.Pcm24:
+                output[0] = (byte)pcm;
+                output[1] = (byte)(pcm >> 8);
+                output[2] = (byte)(pcm >> 16);
+                break;
+            case SampleEncoding.Pcm32:
+                BinaryPrimitives.WriteInt32LittleEndian(output, pcm);
+                break;
+        }
     }
 
     private static float ReadSample(DeviceFormat format, ReadOnlySpan<byte> source, int offset) => format.Encoding switch
@@ -146,94 +147,42 @@ public static class SampleConverter
         SampleEncoding.Pcm16 => BitConverter.ToInt16(source.Slice(offset, 2)) / 32768f,
         SampleEncoding.Pcm24 => ((source[offset] | (source[offset + 1] << 8) | (source[offset + 2] << 16)) << 8) / 2147483648f,
         SampleEncoding.Pcm32 => BitConverter.ToInt32(source.Slice(offset, 4)) / 2147483648f,
-        SampleEncoding.Float32 => BitConverter.ToSingle(source.Slice(offset, 4)),
+        SampleEncoding.Float32 => FiniteOrZero(BitConverter.ToSingle(source.Slice(offset, 4))),
         _ => 0f,
     };
 
-    /// <summary>
-    /// WAVE 声道顺序下混成立体声：FL,FR,FC,LFE,BL,BR,(SL,SR)。
-    /// 中置/环绕按 -3 dB（0.7071）折叠，LFE 丢弃（避免低频过载）。
-    /// </summary>
-    private static void MixSurround(DeviceFormat format, ReadOnlySpan<byte> source, int frameOffset, int bytesPerSample, out float left, out float right)
+    /// <summary>WAVE 按扬声器位升序排列。沿用原有 -3 dB 折叠和丢弃 LFE 的策略。</summary>
+    internal static (float Left, float Right)[] BuildDownmix(int channels, uint mask)
     {
+        if (BitOperations.PopCount(mask) != channels || (mask & ~0x3ffffu) != 0)
+        {
+            // 无掩码或驱动报告的位数不符：沿用传统声道顺序，不猜测 7.1 之后的布局。
+            mask = channels switch
+            {
+                3 => 0x007, // FL FR FC
+                4 => 0x033, // quad
+                5 => 0x037, // 5.0
+                6 => 0x03f, // 5.1
+                7 => 0x70f, // 6.1 (BC SL SR)
+                _ => 0x63f, // 7.1
+            };
+        }
+
         const float fold = 0.70710678f;
-        var channels = format.Channels;
-
-        left = SampleChannel(format, source, frameOffset, bytesPerSample, 0, channels);
-        right = SampleChannel(format, source, frameOffset, bytesPerSample, 1, channels);
-
-        switch (channels)
+        var matrix = new (float, float)[BitOperations.PopCount(mask)];
+        for (var i = 0; mask != 0; i++, mask &= mask - 1)
         {
-            case 2:
-                break;
-
-            case 3: // FL,FR,FC
+            matrix[i] = BitOperations.TrailingZeroCount(mask) switch
             {
-                var center = SampleChannel(format, source, frameOffset, bytesPerSample, 2, channels) * fold;
-                left += center;
-                right += center;
-                break;
-            }
-
-            case 4: // FL,FR,BL,BR
-                left += SampleChannel(format, source, frameOffset, bytesPerSample, 2, channels) * fold;
-                right += SampleChannel(format, source, frameOffset, bytesPerSample, 3, channels) * fold;
-                break;
-
-            case 5: // FL,FR,FC,BL,BR
-            {
-                var center = SampleChannel(format, source, frameOffset, bytesPerSample, 2, channels) * fold;
-                left += center + (SampleChannel(format, source, frameOffset, bytesPerSample, 3, channels) * fold);
-                right += center + (SampleChannel(format, source, frameOffset, bytesPerSample, 4, channels) * fold);
-                break;
-            }
-
-            case 6: // FL,FR,FC,LFE,BL,BR
-            {
-                var center = SampleChannel(format, source, frameOffset, bytesPerSample, 2, channels) * fold;
-                left += center + (SampleChannel(format, source, frameOffset, bytesPerSample, 4, channels) * fold);
-                right += center + (SampleChannel(format, source, frameOffset, bytesPerSample, 5, channels) * fold);
-                break;
-            }
-
-            case 7: // FL,FR,FC,LFE,BC,SL,SR
-            {
-                var center = SampleChannel(format, source, frameOffset, bytesPerSample, 2, channels) * fold;
-                var back = SampleChannel(format, source, frameOffset, bytesPerSample, 4, channels) * fold;
-                left += center + back + (SampleChannel(format, source, frameOffset, bytesPerSample, 5, channels) * fold);
-                right += center + back + (SampleChannel(format, source, frameOffset, bytesPerSample, 6, channels) * fold);
-                break;
-            }
-
-            default: // 7.1: FL,FR,FC,LFE,BL,BR,SL,SR
-            {
-                var center = SampleChannel(format, source, frameOffset, bytesPerSample, 2, channels) * fold;
-                left += center
-                        + (SampleChannel(format, source, frameOffset, bytesPerSample, 4, channels) * fold)
-                        + (SampleChannel(format, source, frameOffset, bytesPerSample, 6, channels) * fold);
-                right += center
-                         + (SampleChannel(format, source, frameOffset, bytesPerSample, 5, channels) * fold)
-                         + (SampleChannel(format, source, frameOffset, bytesPerSample, 7, channels) * fold);
-                break;
-            }
-        }
-    }
-
-    private static float SampleChannel(DeviceFormat format, ReadOnlySpan<byte> source, int frameOffset, int bytesPerSample, int channel, int channels)
-    {
-        if (channel >= channels)
-        {
-            return 0f;
+                0 => (1f, 0f),                    // FL
+                1 => (0f, 1f),                    // FR
+                3 => (0f, 0f),                    // LFE
+                4 or 6 or 9 or 12 or 15 => (fold, 0f),  // BL FLC SL TFL TBL
+                5 or 7 or 10 or 14 or 17 => (0f, fold), // BR FRC SR TFR TBR
+                _ => (fold, fold),                // FC BC TC TFC TBC
+            };
         }
 
-        var offset = frameOffset + (channel * bytesPerSample);
-        return offset + bytesPerSample <= source.Length ? ReadSample(format, source, offset) : 0f;
+        return matrix;
     }
-
-    private static float Clamp(float value) => value switch
-    {
-        > 1f => 1f,
-        < -1f => -1f,
-        _ => value,
-    };
 }

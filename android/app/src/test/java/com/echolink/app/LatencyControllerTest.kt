@@ -235,6 +235,43 @@ class LatencyControllerTest {
     }
 
     @Test
+    fun switchingToManualRemovesAnExistingUnderrunBoost() {
+        val controller = controller()
+        val clock = Clock()
+        assertTrue(controller.step(clock, minMs = 0.0, underrun = 1).ratchetMs > 0)
+        repeat(40) { controller.step(clock, fixed = 12.0) }
+        val decision = controller.step(clock, fixed = 12.0)
+        assertEquals(12.0, decision.targetMs, 0.0)
+        assertEquals(0L, decision.holdRemainingMs)
+    }
+
+    @Test
+    fun longPauseDoesNotDecayDuringTheHoldPeriod() {
+        val controller = controller()
+        val bumped = controller.update(0.0, 0.0, 1, 240, 0.0, 1_000)
+        val resumed = controller.update(20.0, 20.0, 0, 240, 0.0, 62_000)
+        assertEquals(bumped.ratchetMs - 0.1, resumed.ratchetMs, 1e-9)
+    }
+
+    @Test
+    fun burstDurationUsesOutputClockButTargetFramesUseSourceClock() {
+        val controller = controller()
+        val clock = Clock()
+        repeat(40) { controller.update(10.0, 10.0, 0, 480, 0.0, clock.tick(), outputRate = 96_000) }
+        val decision = controller.update(10.0, 10.0, 0, 480, 0.0, clock.tick(), outputRate = 96_000)
+        assertEquals(10.0, decision.targetMs, 0.0)
+        assertEquals(480, decision.targetFrames)
+    }
+
+    @Test
+    fun p99IncludesSecondOfTwoObservations() {
+        val controller = controller()
+        controller.onJitter(0)
+        controller.onJitter(-12_001)
+        assertEquals(12_250.0, controller.percentileUs(0.99), 0.0)
+    }
+
+    @Test
     fun jitterIsReportedButDoesNotDriveTarget() {
         val controller = controller()
         val clock = Clock()

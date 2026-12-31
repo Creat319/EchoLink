@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Runtime.InteropServices;
 using EchoLink.Core.Audio;
 using EchoLink.Core.Protocol;
 using EchoLink.Core.Transport;
@@ -139,12 +140,10 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
     private LoopbackCapture? _capture;
     private KeepAliveRenderer? _keepAlive;
     private MicUplinkPlayer? _micPlayer;
-    private StreamingResampler? _resampler;
+    private CaptureConverter? _converter;
     private Packetizer? _packetizer;
 
-    private float[] _stereoScratch = new float[8192 * 2];
-    private float[] _resampledScratch = new float[8192 * 2];
-    private short[] _dumpScratch = new short[8192 * 2];
+    private byte[] _dumpScratch = [];
     private WaveFileWriter? _waveWriter;
 
     private Thread? _linkThread;
@@ -153,7 +152,6 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
     private long _framesCaptured;
     private long _silentCallbacks;
-    private long _dspOverruns;
 
     /// <summary>
     /// 最近一秒内的峰值 / RMS（读后用 Interlocked 取走并归零）。
@@ -182,14 +180,14 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
     /// 分成两个字段时，UI 可能读到「新的状态 + 旧的描述」，出现自相矛盾的界面。
     /// </summary>
     private LinkStatus _status = LinkStatus.Initial;
-    private PhoneReport? _phoneReport;
-    private long _phoneReportTimestamp;
+    private sealed record TimedReport(PhoneReport Value, long Timestamp)
+    {
+        public double Age => Stopwatch.GetElapsedTime(Timestamp).TotalSeconds;
+    }
 
-    /// <summary>最新一次回报里手机端声明的协议版本；0 = 还没收到过。</summary>
-    private volatile ushort _phoneVersion;
-
-    /// <summary>最近一轮局域网发现到的设备（供界面展示）。</summary>
-    private IReadOnlyList<DiscoveredPhone> _discoveredPhones = Array.Empty<DiscoveredPhone>();
+    private const double ReportTimeoutSeconds = 5;
+    private volatile TimedReport? _lastReport;
+    private CancellationTokenSource? _shutdown;
     private bool _warnedVolumeUnsupported;
     private bool _warnedPhoneVersion;
     private IReadOnlyList<TargetCandidate> _candidates = Array.Empty<TargetCandidate>();
@@ -211,7 +209,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
     public event Action<PhoneReport>? PhoneReportReceived;
 
-    public bool IsRunning => _capture is not null && _monitorThread is { IsAlive: true };
+    public bool IsRunning => !_stop && _monitorThread is { IsAlive: true };
 
     public IReadOnlyList<TargetCandidate> Candidates => _candidates;
 
@@ -224,11 +222,16 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
         _stop = false;
         _lastError = null;
+        _lastReport = null;
+        _lastSentPackets = 0;
+        WriteDoubleBits(ref _packetsPerSecondBits, 0);
         StartLogFile();
         Log($"引擎启动 | 版本 {typeof(EchoLinkEngine).Assembly.GetName().Version} | " +
             $"系统 {Environment.OSVersion.Version} | 设备「{_options.CaptureDeviceName}」| " +
             $"端口 {_options.AudioPort}→{_options.ReportPort}");
         _clock.Restart();
+        _lastSendMs = _maxSendIntervalMs = 0;
+        _sendStalls = 0;
         _framesCaptured = 0;
         _silentCallbacks = 0;
         _peakDisplay = 0;
@@ -245,7 +248,6 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         if (_options.EnableMic)
         {
             _micPlayer = new MicUplinkPlayer(_options.MicDeviceId, _options.MicDeviceName);
-            _transport.UplinkSink = _micPlayer;
             try
             {
                 _micPlayer.Start();
@@ -255,6 +257,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                 }
                 else
                 {
+                    _transport.UplinkSink = _micPlayer;
                     Log($"上行播放已启动：{_micPlayer.DeviceName}");
                 }
             }
@@ -285,15 +288,17 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             catch (Exception ex)
             {
                 Log("保活流启动失败（静音时会没有数据，但播放仍然工作）: " + ex.Message);
+                _keepAlive.Dispose();
                 _keepAlive = null;
             }
         }
 
-        _capture = new LoopbackCapture(_options.CaptureDeviceId, _options.CaptureMode, this, _options.CaptureDeviceName);
+        // 用真实发送时刻（QPC 微秒）而非 sampleCount 的名义时间。首个回调前就要准备好。
+        _packetizer = new Packetizer(this, _ => (uint)(_clock.Elapsed.TotalMilliseconds * 1000.0));
+        _capture = CreateCapture();
         _capture.Start();
 
         var info = _capture.EngineInfo ?? throw new InvalidOperationException("环回抓取没有返回引擎信息");
-        _resampler = new StreamingResampler(info.Format.SampleRate);
 
         // 明确记录"是否经过重采样"：排查爆音时这是第一个要看的分叉点。
         // 设备是 48 kHz 就走直通，重采样器完全不参与；不是 48 kHz 才走多相重采样。
@@ -301,17 +306,14 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         Log(info.Format.SampleRate == PacketFormat.SampleRate
             ? $"采样率一致（{info.Format.SampleRate} Hz），音频直通，不经过重采样"
             : $"重采样已启用：{info.Format.SampleRate} Hz → {PacketFormat.SampleRate} Hz");
-        // 时间戳用**真实发送时刻**（QPC 微秒），不再是 sampleCount 推导出的名义时间。
-        // 名义时间戳是 sampleCount 的函数，信息冗余；换成发送时刻后，接收端做差分会自然消掉
-        // PC 侧的成批投递延迟，只留下链路与调度抖动，才能区分“PC 卡了”和“网络卡了”。
-        _packetizer = new Packetizer(this, _ => (uint)(_clock.Elapsed.TotalMilliseconds * 1000.0));
 
         if (!string.IsNullOrWhiteSpace(_options.WavDumpPath))
         {
             StartWavDump(_options.WavDumpPath!);
         }
 
-        SetStatus(EchoLinkLinkState.StreamingAwaitingReport, "已开始发送，等待手机回报…");
+        _shutdown = new CancellationTokenSource();
+        SetStatus(EchoLinkLinkState.Probing, "正在查找接收端…");
 
         _linkThread = new Thread(LinkThread) { IsBackground = true, Name = "EchoLink-Link" };
         _linkThread.Start();
@@ -331,8 +333,11 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         }
 
         _stop = true;
+        _shutdown?.Cancel();
         _linkThread?.Join(TimeSpan.FromSeconds(2));
         _monitorThread?.Join(TimeSpan.FromSeconds(2));
+        _shutdown?.Dispose();
+        _shutdown = null;
         _linkThread = null;
         _monitorThread = null;
 
@@ -423,8 +428,8 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         var transport = _transport;
         var info = capture?.EngineInfo;
         var counters = capture?.Counters;
-        var report = _phoneReport;
-        var reportTicks = Interlocked.Read(ref _phoneReportTimestamp);
+        var lastReport = _lastReport;
+        var reportAge = lastReport?.Age ?? double.MaxValue;
         var status = Volatile.Read(ref _status);
 
         return new EchoLinkSnapshot
@@ -457,9 +462,9 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             RmsLevel = _rmsDisplay,
             LastError = _lastError,
             Candidates = _candidates.Select(c => c.ToString()).ToList(),
-            Phone = report,
-            SecondsSincePhoneReport = reportTicks == 0 ? double.MaxValue : (Stopwatch.GetTimestamp() - reportTicks) / (double)Stopwatch.Frequency,
-            VolumeControlSupported = CanSendControl,
+            Phone = reportAge <= ReportTimeoutSeconds && !_stop ? lastReport?.Value : null,
+            SecondsSincePhoneReport = reportAge,
+            VolumeControlSupported = reportAge <= ReportTimeoutSeconds && lastReport?.Value.Version >= PhoneReport.MinControlVersion,
             MicEnabled = _micPlayer is not null,
             MicDeviceName = _micPlayer?.DeviceName ?? "-",
             MicError = _micPlayer?.FatalError,
@@ -475,6 +480,12 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
     // ------------------------------------------------------------------ 抓取回调（热路径）
 
+    private LoopbackCapture CreateCapture()
+        => new(_options.CaptureDeviceId, _options.CaptureMode, this, _options.CaptureDeviceName)
+        {
+            FormatReady = (format, frames) => _converter = new CaptureConverter(format, frames),
+        };
+
     void ILoopbackSink.OnLoopbackData(ReadOnlySpan<byte> data, int frames, bool silent, ulong devicePosition)
     {
         try
@@ -484,35 +495,15 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
                 Interlocked.Increment(ref _silentCallbacks);
             }
 
-            var format = _capture?.EngineInfo?.Format;
+            var converter = _converter;
             var packetizer = _packetizer;
-            if (format is null || packetizer is null)
+            if (_stop || converter is null || packetizer is null)
             {
                 return;
             }
 
-            // 自愈：监控线程可能刚把抓取器换成了另一台设备（采样率不同），
-            // 而新抓取器的回调在重采样器发布之前就已经开始跑了。
-            // 这里按「格式 vs 重采样器采样率」对账，而不是依赖发布时序 ——
-            // 那个时序在重开路径上无法保证（Start() 一返回回调就可能已经在跑）。
-            var resampler = Volatile.Read(ref _resampler);
-            if (resampler is null || resampler.InputSampleRate != format.SampleRate)
-            {
-                resampler = new StreamingResampler(format.SampleRate);
-                Volatile.Write(ref _resampler, resampler);
-                Log($"重采样器按新格式重建：{format.SampleRate} Hz → {PacketFormat.SampleRate} Hz");
-            }
-
-            EnsureScratch(frames);
-
-            var converted = SampleConverter.ToStereoFloat(format, data, frames, _stereoScratch);
-            if (converted <= 0)
-            {
-                Interlocked.Increment(ref _dspOverruns);
-                return;
-            }
-
-            var resampled = resampler.Process(_stereoScratch, converted, _resampledScratch);
+            var stereo = converter.Convert(data, frames, silent);
+            var resampled = stereo.Length / PacketFormat.Channels;
             if (resampled <= 0)
             {
                 return;
@@ -526,7 +517,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             var length = resampled * 2;
             for (var i = 0; i < length; i++)
             {
-                var value = _resampledScratch[i];
+                var value = stereo[i];
                 var magnitude = Math.Abs(value);
                 if (magnitude > peak)
                 {
@@ -541,17 +532,16 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             MergeMax(ref _peakLatestBits, peak);
             WriteDoubleBits(ref _rmsLatestBits, Math.Sqrt(sumSquares / Math.Max(1, length)));
 
-            if (_waveWriter is not null)
-            {
-                WriteDump(resampled);
-            }
-
-            packetizer.Push(_resampledScratch, resampled);
+            packetizer.Push(stereo, resampled);
             // 每次抓取回调结束就把尾巴发出去：包长跟着抓取粒度走（S/PDIF 上 128 帧 ≈ 2.67 ms），
             // 而不是固定攒满 240 帧再发——后者在 2.67 ms 粒度下会多等 0–5 ms。
             packetizer.Flush();
 
             TrackSendInterval();
+            if (_waveWriter is not null)
+            {
+                WriteDump(stereo);
+            }
         }
         catch (Exception ex)
         {
@@ -590,42 +580,23 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
         }
     }
 
-    private void EnsureScratch(int frames)
-    {
-        if (frames <= _stereoScratch.Length / 2)
-        {
-            return;
-        }
-
-        var capacity = Math.Max(frames, _stereoScratch.Length == 0 ? 8192 : _stereoScratch.Length / 2) * 2;
-        _stereoScratch = new float[capacity];
-        _resampledScratch = new float[capacity + 256];
-        _dumpScratch = new short[capacity + 256];
-    }
-
-    private void WriteDump(int frames)
+    private void WriteDump(ReadOnlySpan<float> samples)
     {
         var writer = _waveWriter;
-        if (writer is null || frames * 2 > _dumpScratch.Length)
+        if (writer is null)
         {
             return;
         }
 
-        for (var i = 0; i < frames * 2; i++)
+        var bytes = samples.Length * sizeof(short);
+        if (_dumpScratch.Length < bytes) _dumpScratch = new byte[bytes];
+        var pcm = MemoryMarshal.Cast<byte, short>(_dumpScratch.AsSpan(0, bytes));
+        for (var i = 0; i < samples.Length; i++)
         {
-            var value = _resampledScratch[i];
-            _dumpScratch[i] = value switch
-            {
-                > 1f => 32767,
-                < -1f => -32768,
-                _ => (short)(value * 32767f),
-            };
+            pcm[i] = SampleConverter.ToPcm16(samples[i]);
         }
 
-        var bytes = frames * 2 * sizeof(short);
-        var buffer = new byte[bytes];
-        Buffer.BlockCopy(_dumpScratch, 0, buffer, 0, bytes);
-        writer.Write(buffer, 0, bytes);
+        writer.Write(_dumpScratch, 0, bytes);
     }
 
     // ------------------------------------------------------------------ UDP 出口
@@ -641,7 +612,7 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
     /// 是否允许下发控制包。只有手机端声明它认识控制包（回报版本 ≥ 4）才发——
     /// 否则 28 B 的控制包会被旧版 APK 当成 2 帧音频播出来（每秒一下咔哒声）。
     /// </summary>
-    private bool CanSendControl => _phoneVersion >= PhoneReport.MinControlVersion;
+    private bool CanSendControl => _lastReport is { Age: <= ReportTimeoutSeconds, Value.Version: >= PhoneReport.MinControlVersion };
 
     /// <summary>手机端播放增益（1.0 = 原始音量）。拖动滑条时立即下发。</summary>
     public float PhoneVolume
@@ -661,11 +632,11 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             {
                 _transport?.SendControl(PacketFormat.ControlSetGain, clamped);
             }
-            else if (!_warnedVolumeUnsupported && _phoneVersion != 0)
+            else if (!_warnedVolumeUnsupported && _lastReport is { Age: <= ReportTimeoutSeconds } latest)
             {
                 // 别让用户以为滑条坏了：明确说是手机端版本太旧
                 _warnedVolumeUnsupported = true;
-                Log($"⚠ 手机端回报版本 {_phoneVersion} 不支持音量控制（需要 ≥ {PhoneReport.MinControlVersion}），" +
+                Log($"⚠ 手机端回报版本 {latest.Value.Version} 不支持音量控制（需要 ≥ {PhoneReport.MinControlVersion}），" +
                     "请更新新版 APK。音频不受影响。");
             }
         }
@@ -675,121 +646,77 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
     private void LinkThread()
     {
-        var targets = ResolveTargets();
-        if (targets.Count == 0)
+        var token = _shutdown!.Token;
+        var transport = _transport!;
+        if (!_options.AutoDiscoverTarget)
         {
-            SetStatus(EchoLinkLinkState.StreamingAwaitingReport, "未发现 USB 网络共享适配器，请在 PC 端填写手机 IP（手机界面会显示）");
-            Log(Volatile.Read(ref _status).Description);
+            if (!IPAddress.TryParse(_options.ManualTargetAddress, out var address) ||
+                address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                SetStatus(EchoLinkLinkState.Faulted, "请填写手机的 IPv4 地址");
+                return;
+            }
+            WarnIfLoopback(address);
+            Connect(address, "手动指定");
             return;
         }
 
-        foreach (var (target, label) in targets)
+        // 手机可以晚于电脑启动。未选定前只发发现包，选定后不因短时断流改投另一台手机。
+        while (!token.IsCancellationRequested)
         {
-            if (_stop || _transport is null)
+            string hint;
+            try
             {
-                return;
-            }
-
-            SetStatus(EchoLinkLinkState.Probing, $"正在探测 {label} ({target})");
-            Log(Volatile.Read(ref _status).Description);
-            _transport.Remote = target;
-
-            var deadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * _options.ProbeTimeoutMs / 1000);
-            while (Stopwatch.GetTimestamp() < deadline && !_stop)
-            {
-                if (SecondsSinceReport() < 1.0)
+                _candidates = TargetDiscovery.DiscoverCandidates();
+                IReadOnlyList<DiscoveredPhone> replies;
+                if (_options.WirelessMode)
                 {
-                    SetStatus(EchoLinkLinkState.Connected, $"已连通 {label} ({target})");
-                    Log(Volatile.Read(ref _status).Description);
+                    replies = LanDiscovery.Discover(transport, _options.AudioPort, _options.ProbeTimeoutMs, _candidates, token);
+                    if (token.IsCancellationRequested) return;
+                }
+                else
+                {
+                    replies = Array.Empty<DiscoveredPhone>();
+                    var tether = _candidates.FirstOrDefault(a => a.IsTethered && a.Gateway is not null);
+                    if (tether?.Gateway is not null)
+                    {
+                        Connect(tether.Gateway, "USB 共享");
+                        return;
+                    }
+                    hint = "未发现 USB 网络共享手机。请开启手机「USB 网络共享」，或在此切换 Wi-Fi 并扫描。";
+                    goto UpdateHint;
+                }
+                var phone = LanDiscovery.SelectReceiver(replies, _candidates);
+                if (phone is not null)
+                {
+                    Connect(phone.Address, $"{phone.Via} · {phone.Name ?? "Android"}");
                     return;
                 }
-
-                Thread.Sleep(50);
+                hint = replies.Count > 1
+                    ? "发现多台手机。停止发送，点「查找手机」选择接收端。"
+                    : "未找到手机，正在重试。请点「开始接收」或手动填写手机 IP。";
             }
-        }
-
-        // 没等到回报也不阻塞播放：继续向评分最高的候选发送，UI 会显示“等待回报”
-        SetStatus(EchoLinkLinkState.StreamingAwaitingReport, $"已向 {targets[0].Target} 发送，但未收到手机回报（检查手机端是否已开始接收 / 防火墙）");
-        _transport!.Remote = targets[0].Target;
-        Log(Volatile.Read(ref _status).Description);
-    }
-
-    private List<(IPEndPoint Target, string Label)> ResolveTargets()
-    {
-        var list = new List<(IPEndPoint, string)>();
-        var manualText = _options.ManualTargetAddress;
-        IPAddress? manualAddress = null;
-        var manualOk = !string.IsNullOrWhiteSpace(manualText)
-                       && IPAddress.TryParse(manualText, out manualAddress);
-
-        if (!string.IsNullOrWhiteSpace(_options.ManualTargetAddress) && !manualOk)
-        {
-            Log($"手动地址无法解析：{_options.ManualTargetAddress}");
-        }
-
-        // 手动模式：只用用户填的地址。
-        if (!_options.AutoDiscoverTarget)
-        {
-            if (!manualOk)
+            catch (Exception ex) when (ex is System.Net.NetworkInformation.NetworkInformationException or System.Net.Sockets.SocketException)
             {
-                Log("已选择手动指定地址，但地址为空或无法解析 —— 请在“手机地址”卡片里填手机 IP");
-                return list;
+                hint = "网络发生变化，正在重试：" + ex.Message;
             }
-
-            list.Add((new IPEndPoint(manualAddress!, _options.AudioPort), "手动指定"));
-            WarnIfLoopback(manualAddress!);
-            _candidates = Array.Empty<TargetCandidate>();
-            return list;
-        }
-
-        // 自动模式：先按网卡评分探测，**手动地址只作为最后的兜底**。
-        // 这里曾经写成"手动地址非空就直接返回"，导致界面上选着自动发现、
-        // 实际却一直往残留的手动地址发包，表现为"两端都正常但收不到回报"。
-        _candidates = TargetDiscovery.DiscoverCandidates();
-        foreach (var candidate in _candidates)
-        {
-            var address = candidate.Gateway ?? candidate.LocalAddress;
-            if (address is null)
+        UpdateHint:
+            if (CurrentLinkState != EchoLinkLinkState.Faulted && Volatile.Read(ref _status).Description != hint)
             {
-                continue;
+                SetStatus(EchoLinkLinkState.Probing, hint);
+                Log(hint);
             }
-
-            list.Add((new IPEndPoint(address, _options.AudioPort), candidate.AdapterName));
+            if (token.WaitHandle.WaitOne(2000)) return;
         }
 
-        // 没有 USB 网络共享适配器（= 不是 USB 连接）时，试试局域网广播发现手机。
-        // 无线连接下这是唯一能"自动找到"手机的途径；找不到就退回手动填 IP。
-        if (list.Count == 0 && _transport is not null)
+        void Connect(IPAddress address, string label)
         {
-            var discovered = LanDiscovery.Discover(_transport, _options.AudioPort);
-            if (discovered.Count > 0)
-            {
-                _discoveredPhones = discovered;
-                foreach (var phone in discovered)
-                {
-                    var label = string.IsNullOrWhiteSpace(phone.Name)
-                        ? "局域网发现"
-                        : $"局域网发现 · {phone.Name}";
-                    list.Add((new IPEndPoint(phone.Address, _options.AudioPort), label));
-                }
-
-                Log($"局域网发现 {discovered.Count} 台设备：" +
-                    string.Join("、", discovered.Select(d => $"{d.Name ?? "未命名"}@{d.Address}")));
-            }
-            else
-            {
-                Log("局域网内没有发现手机（Windows 防火墙可能拦了入站 UDP）。" +
-                    "可以手动填写手机 IP —— 手机「设置」页里有本机地址。");
-            }
+            var target = new IPEndPoint(address, _options.AudioPort);
+            var message = $"{label} · {target}，等待手机回报";
+            if (CurrentLinkState != EchoLinkLinkState.Faulted) SetStatus(EchoLinkLinkState.StreamingAwaitingReport, message);
+            transport.Remote = target;
+            Log(message);
         }
-
-        if (manualOk)
-        {
-            list.Add((new IPEndPoint(manualAddress!, _options.AudioPort), "手动指定（备用）"));
-            WarnIfLoopback(manualAddress!);
-        }
-
-        return list;
     }
 
     /// <summary>
@@ -803,12 +730,6 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             Log($"⚠ 目标 {address} 是本机回环地址，音频不会离开这台电脑。" +
                 "如果手机没连上，请改成「自动发现」或填手机实际 IP（手机界面会显示）。");
         }
-    }
-
-    private double SecondsSinceReport()
-    {
-        var ticks = Interlocked.Read(ref _phoneReportTimestamp);
-        return ticks == 0 ? double.MaxValue : (Stopwatch.GetTimestamp() - ticks) / (double)Stopwatch.Frequency;
     }
 
     /// <summary>
@@ -913,7 +834,14 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
         while (!_stop)
         {
-            Thread.Sleep(1000);
+            if (_shutdown!.Token.WaitHandle.WaitOne(1000)) break;
+
+            // 回报超时与音频设备是否健康无关；健康分支也必须检查。
+            if (CurrentLinkState == EchoLinkLinkState.Connected && _lastReport is { Age: > ReportTimeoutSeconds })
+            {
+                SetStatus(EchoLinkLinkState.StreamingAwaitingReport, "手机回报中断，仍在向原地址发送。请检查手机接收状态和 IP。");
+                Log(Volatile.Read(ref _status).Description);
+            }
 
             var now = Stopwatch.GetTimestamp();
             var elapsed = (now - lastTick) / (double)Stopwatch.Frequency;
@@ -963,6 +891,14 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
 
                 if (_capture is { IsRunning: true })
                 {
+                    if (_options.CaptureDeviceId is null && _capture.DefaultOutputChanged && nowMs >= nextRecoveryMs)
+                    {
+                        RecoverCaptureGroup("系统默认播放设备已切换", recoveryAttempts);
+                        stableSinceMs = -1;
+                        recoveryAttempts = 0;
+                        nextRecoveryMs = nowMs + 250;
+                        continue;
+                    }
                     continue;
                 }
             }
@@ -984,21 +920,13 @@ public sealed class EchoLinkEngine : ILoopbackSink, IPacketSink, IDisposable
             recoveryAttempts++;
             var backoffSeconds = Math.Min(30.0, Math.Pow(2, recoveryAttempts - 1));
             nextRecoveryMs = nowMs + (backoffSeconds * 1000.0);
-
-            if (CurrentLinkState == EchoLinkLinkState.Connected && SecondsSinceReport() > 5)
-            {
-                SetStatus(EchoLinkLinkState.StreamingAwaitingReport, "手机回报中断（超过 5 秒），仍在发送");
-                Log(Volatile.Read(ref _status).Description);
-            }
         }
     }
 
     private void OnReportReceived(PhoneReport report, IPEndPoint source)
     {
-        var first = _phoneReport is null || SecondsSinceReport() > 1.0;
-        _phoneReport = report;
-        _phoneVersion = report.Version;
-        Interlocked.Exchange(ref _phoneReportTimestamp, Stopwatch.GetTimestamp());
+        var first = _lastReport is null or { Age: > 1.0 };
+        _lastReport = new TimedReport(report, Stopwatch.GetTimestamp());
 
         // 版本不匹配时**声音是完全没有的**（旧 APK 会把变长包全判成畸形丢掉），
         // 而且从手机端看不出任何异常，所以这里必须大声报出来，否则很难排查。
@@ -1178,6 +1106,8 @@ public sealed class EchoLinkOptions
     public int AudioPort { get; set; } = PacketFormat.DefaultAudioPort;
 
     public bool AutoDiscoverTarget { get; set; } = true;
+
+    public bool WirelessMode { get; set; }
 
     public string? ManualTargetAddress { get; set; }
 

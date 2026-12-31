@@ -38,6 +38,7 @@ class AudioEngineController(
     private val waterHistory = ArrayDeque<Float>(HISTORY_POINTS + 1)
     private val logLines = ArrayDeque<String>(MAX_LOG_LINES + 1)
     private val paramWarnings = mutableListOf<String>()
+    private var socketError: String? = null
 
     @Volatile
     private var stats: EngineStats = EngineStats.EMPTY
@@ -92,16 +93,15 @@ class AudioEngineController(
     val isRunning: Boolean get() = engine != null
 
     fun start(newSettings: ReceiverSettings) {
-        if (engine != null) {
-            return
-        }
-
-        settings = newSettings
-        EchoLinkStateHolder.updateSettings(newSettings)
-        phase = LinkPhase.LISTENING
-        publish("正在打开音频设备…")
-
         scope.launch {
+            if (engine != null) return@launch
+            settings = newSettings
+            EchoLinkStateHolder.updateSettings(newSettings)
+            phase = LinkPhase.LISTENING
+            socketError = null
+            stats = EngineStats.EMPTY
+            gainValue = 1.0f
+            publish("正在打开音频设备…")
             val newEngine = NativeAudioEngine()
             engine = newEngine
 
@@ -152,8 +152,11 @@ class AudioEngineController(
             receiver = newReceiver
             runCatching { newReceiver.start() }
                 .onFailure {
-                    log("UDP 端口 ${newSettings.port} 打不开：${it.message}")
+                    socketError = "UDP 端口 ${newSettings.port} 打不开：${it.message}"
+                    log(socketError!!)
                     phase = LinkPhase.FAULT
+                    publish(socketError!!)
+                    return@launch
                 }
 
             startedAtMs = SystemClock.elapsedRealtime()
@@ -193,6 +196,11 @@ class AudioEngineController(
     }
 
     fun stop() {
+        scope.launch { stopSession() }
+    }
+
+    private fun stopSession() {
+        if (engine == null) return
         controlJob?.cancel()
         watchdogJob?.cancel()
         controlJob = null
@@ -200,30 +208,34 @@ class AudioEngineController(
         stopMic()
         closeTrace()
 
-        scope.launch {
-            receiver?.close()
-            receiver = null
-            routeMonitor?.stop()
-            routeMonitor = null
-            engine?.stop()
-            engine?.close()
-            engine = null
-            phase = LinkPhase.STOPPED
-            log("已停止")
-            publish("已停止")
-        }
+        receiver?.close()
+        receiver = null
+        routeMonitor?.stop()
+        routeMonitor = null
+        engine?.stop()
+        engine?.close()
+        engine = null
+        phase = LinkPhase.STOPPED
+        stats = EngineStats.EMPTY
+        beepPromptVisible = false
+        log("已停止")
+        publish("已停止")
     }
 
     fun playTestBeep() {
-        engine?.playBeep()
-        log("播放测试音（1 kHz / 400 ms）")
+        scope.launch {
+            engine?.playBeep() ?: return@launch
+            log("播放测试音（1 kHz / 400 ms）")
+        }
     }
 
     fun confirmBeep(heard: Boolean) {
-        beepConfirmed = heard
-        beepPromptVisible = false
-        log(if (heard) "用户确认听到测试音" else "用户表示没听到测试音：请检查媒体音量/输出设备/是否被重路由到蓝牙")
-        publish(if (heard) "已确认出声" else "请注意：用户未确认听到测试音")
+        scope.launch {
+            beepConfirmed = heard
+            beepPromptVisible = false
+            log(if (heard) "用户确认听到测试音" else "用户表示没听到测试音：请检查媒体音量/输出设备/是否被重路由到蓝牙")
+            publish(if (heard) "已确认出声" else "请注意：用户未确认听到测试音")
+        }
     }
 
     fun requestReopen(reason: String) {
@@ -284,6 +296,7 @@ class AudioEngineController(
             nowMs = nowMs,
             fixedTargetMs = fixedTarget,
             capacityWaterMs = sustainableWaterMs(),
+            outputRate = stats.sampleRate,
         )
 
         // 缓冲扩容要用"控制器想要的水位"，不能用被容量压过的 targetMs，
@@ -311,14 +324,16 @@ class AudioEngineController(
                 lastUnderrunLogMs = nowMs
                 log("欠载（水位最低 ${"%.1f".format(windowMinMs)} ms / 目标 ${"%.1f".format(decision.targetMs)} ms）")
             }
-        } else if (underrunPendingCheckMs > 0 && nowMs - underrunPendingCheckMs >= UNDERRUN_SETTLE_MS) {
+        }
+        // 连续欠载更需要复查，不能等到已经恢复的第一个周期才重垫。
+        if (underrunPendingCheckMs > 0 && nowMs - underrunPendingCheckMs >= UNDERRUN_SETTLE_MS) {
             underrunPendingCheckMs = 0
             settleAfterUnderrun(activeEngine, nowMs)
         }
 
         // Oboe 缓冲该多大，由**相邻回调间隔**决定（不是欠载次数）：
         // 回调迟到时网络线程照常写环，环水位只会涨；被抽干的是 Oboe 缓冲。
-        maybeGrowBuffer(activeEngine, nowMs);
+        if (stats.running && !stats.prefillActive) maybeGrowBuffer(activeEngine, nowMs)
 
         pushWaterHistory(stats.waterMs)
         writeTraceRow(nowMs, windowMinMs, decision.targetMs)
@@ -331,11 +346,7 @@ class AudioEngineController(
         }
 
         val network = receiver?.snapshot ?: NetworkSnapshot()
-        phase = when {
-            stats.errorPending -> LinkPhase.REOPENING
-            network.packetsReceived > 0 && network.lastArrivalAgeMs < 1000 -> LinkPhase.STREAMING
-            else -> LinkPhase.LISTENING
-        }
+        phase = playbackPhase(stats, network)
 
         publish(statusTextFor(phase, network))
     }
@@ -414,7 +425,8 @@ class AudioEngineController(
         lastBufferBumpUnderruns = stats.underrunEvents
 
         val burst = stats.framesPerBurst
-        val burstMs = if (burst > 0) burst * 1000.0 / Protocol.SAMPLE_RATE else 0.0
+        val outputRate = stats.sampleRate.takeIf { it > 0 } ?: Protocol.SAMPLE_RATE
+        val burstMs = if (burst > 0) burst * 1000.0 / outputRate else 0.0
 
         // 一次跳到"够用"的档位，而不是每次 +1（见 BufferSizing 的说明）
         // 用"想要的水位"而不是被容量压过的目标：容量不足正是要扩容的理由。
@@ -440,7 +452,7 @@ class AudioEngineController(
                 // 用帧数自己换算毫秒：stats.bufferMs 是**改之前**的采样值，
                 // 直接打出来会永远比实际小一档（日志里出现过"1024 帧 / 16.0 ms"，
                 // 实际 1024 帧 @48k 是 21.3 ms），排查时容易被带偏。
-                val actualMs = frames * 1000.0 / Protocol.SAMPLE_RATE
+                val actualMs = frames * 1000.0 / outputRate
                 log("缓冲上调到 $bufferBursts burst（$frames 帧 / ${"%.1f".format(actualMs)} ms）：$cause")
             } else {
                 log("缓冲扩容未生效：请求 $attempt burst，设备实际仍是 $frames 帧 —— $cause")
@@ -485,22 +497,34 @@ class AudioEngineController(
 
     private fun reopen(reason: String) {
         val activeEngine = engine ?: return
+        if (socketError != null) return
         reopenCount++
         lastReopenReason = reason
         log("重开音频流（第 $reopenCount 次）：$reason")
 
         val result = activeEngine.reopen()
+        // 路由切换后 burst 大小可能改变，绝不能用旧设备的参数换算新设备的缓冲。
+        activeEngine.readStats(statsBuffer)
+        stats = EngineStats.from(statsBuffer)
+        waterMinWindow.clear()
+        paramWarnings.clear()
+        underrunPendingCheckMs = 0
+        lastUnderrunEvents = stats.underrunEvents
+        controlWarm = false
         if (result != 0) {
             log("重开失败，返回码 $result")
             phase = LinkPhase.FAULT
         } else {
-            phase = LinkPhase.STREAMING
+            phase = playbackPhase(stats, receiver?.snapshot ?: NetworkSnapshot())
 
             // 重开后原生侧会按默认 2 burst 重新开流，上一次调好的缓冲就丢了 ——
             // 实测「耳机拔出」重开一次要白吃约 10 次欠载（2→3→4 burst 重走一遍）。
             // 这里直接把上次的档位补回去。
             if (bufferBursts > START_BUFFER_BURSTS) {
-                val restored = activeEngine.setBufferSizeInBursts(bufferBursts)
+                activeEngine.setBufferSizeInBursts(bufferBursts)
+                activeEngine.readStats(statsBuffer)
+                stats = EngineStats.from(statsBuffer)
+                val restored = stats.bufferSizeFrames
                 val burst = stats.framesPerBurst
                 if (restored > 0 && burst > 0) {
                     val actual = restored / burst
@@ -526,11 +550,6 @@ class AudioEngineController(
     }
 
     private fun onRouteChanged(reason: String) {
-        if (engine == null) {
-            return
-        }
-
-        log("音频路由变化：$reason")
         scope.launch { reopen(reason) }
     }
 
@@ -599,7 +618,8 @@ class AudioEngineController(
     }
 
 
-    private fun buildReport(network: NetworkSnapshot): ByteArray {        val current = stats
+    private fun buildReport(network: NetworkSnapshot): ByteArray {
+        val current = stats
         return StatusReport.build(
             reportSeq = reportSeq++,
             framesPlayed = current.framesPlayed,
@@ -649,7 +669,7 @@ class AudioEngineController(
                 jitterP50Ms = jitterP50Ms,
                 controlWarm = controlWarm,
                 bufferBursts = bufferBursts,
-            gain = gainValue,
+                gain = gainValue,
                 reopenCount = reopenCount,
                 lastReopenReason = lastReopenReason,
                 paramWarnings = warningsForUi(),
@@ -729,7 +749,7 @@ class AudioEngineController(
                     "%.1f,%.2f,%.2f,%.6f,%.2f,%d,%d,%.1f,%.1f",
                     elapsedSec,
                     waterMinMs,
-                    stats.waterMs,
+                    waterAvgMs,
                     stats.ratio,
                     targetMs,
                     bufferBursts,
@@ -836,8 +856,14 @@ class AudioEngineController(
     }
 
     override fun close() {
-        stop()
-        scope.cancel()
+        // onDestroy 可能紧随 ACTION_STOP；先完成串行释放，再取消调度域。
+        scope.launch {
+            try {
+                stopSession()
+            } finally {
+                scope.cancel()
+            }
+        }
     }
 
     private companion object {
@@ -892,4 +918,11 @@ class AudioEngineController(
         /** oboe::Result::ErrorUnimplemented。独占（MMAP）下缓冲由驱动固定时返回，属正常情况。 */
         const val OBOE_ERROR_UNIMPLEMENTED = -898
     }
+}
+
+internal fun playbackPhase(engine: EngineStats, network: NetworkSnapshot): LinkPhase = when {
+    engine.errorPending -> LinkPhase.REOPENING
+    !engine.running -> LinkPhase.FAULT
+    network.packetsReceived > 0 && network.lastArrivalAgeMs < 1000 -> LinkPhase.STREAMING
+    else -> LinkPhase.LISTENING
 }

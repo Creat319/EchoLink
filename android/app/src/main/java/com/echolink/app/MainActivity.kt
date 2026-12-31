@@ -84,16 +84,21 @@ class MainActivity : ComponentActivity() {
             var showOnboarding by remember { mutableStateOf(!settingsStore.onboardingDone()) }
 
             if (showOnboarding) {
-                EchoLinkTheme(appearance = state.settings.appearance) {
-                    OnboardingScreen(
-                        initialLanguage = state.settings.language,
-                        onLanguageChange = { language ->
-                            // 选语言立即生效并落盘，跳过后也记住
-                            applySettings(EchoLinkStateHolder.liveSettings.copy(language = language))
-                        },
-                        onFinish = {
-                            settingsStore.markOnboardingDone()
-                            showOnboarding = false
+                EchoLinkTheme(
+                    appearance = state.settings.appearance,
+                    material = state.settings.material,
+                    themeColor = state.settings.themeColor,
+                ) {
+                OnboardingScreen(
+                    initialLanguage = state.settings.language,
+                    onLanguageChange = { language ->
+                        // 选语言立即生效并落盘，跳过后也记住
+                        applySettings(EchoLinkStateHolder.liveSettings.copy(language = language))
+                    },
+                    onOpenInstallUrl = { openWindowsDownloadPage() },
+                    onFinish = {
+                        settingsStore.markOnboardingDone()
+                        showOnboarding = false
                         },
                     )
                 }
@@ -108,7 +113,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            EchoLinkTheme(appearance = state.settings.appearance) {
+            EchoLinkTheme(
+                appearance = state.settings.appearance,
+                material = state.settings.material,
+                themeColor = state.settings.themeColor,
+            ) {
                 EchoLinkApp(
                     state = state,
                     onStart = {
@@ -219,11 +228,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openDownloadPage() {
-        runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.ANDROID_DOWNLOAD_URL)))
+        private fun openDownloadPage() {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.ANDROID_DOWNLOAD_URL)))
+            }
         }
-    }
+
+        private fun openWindowsDownloadPage() {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.WINDOWS_DOWNLOAD_URL)))
+            }
+        }
 
     /**
      * 是否需要（且能够）请求录音权限。

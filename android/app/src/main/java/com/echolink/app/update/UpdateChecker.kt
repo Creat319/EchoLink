@@ -26,8 +26,11 @@ object UpdateChecker {
      */
     const val VERSION_CHECK_ENABLED = true
 
-    /** 新服务器上的 APK 直链（80 端口）。 */
-    const val ANDROID_DOWNLOAD_URL = "http://119.29.52.92/dl/android"
+        /** 新服务器上的 APK 直链（80 端口）。 */
+        const val ANDROID_DOWNLOAD_URL = "http://119.29.52.92/dl/android"
+
+        /** 新服务器上的 Windows 安装包直链（80 端口），给手机端引导里的电脑端下载按钮用。 */
+        const val WINDOWS_DOWNLOAD_URL = "http://119.29.52.92/dl/windows"
 
     data class Result(
         val latestVersion: String,

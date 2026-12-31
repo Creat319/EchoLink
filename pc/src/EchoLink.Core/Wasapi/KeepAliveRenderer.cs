@@ -84,10 +84,18 @@ public sealed class KeepAliveRenderer : IDisposable
 
     public bool IsRunning => _thread is { IsAlive: true };
 
-    public double RenderedSeconds => Interlocked.Read(ref _renderedFrames) / 48000.0;
+    internal string? DeviceId { get; private set; }
+    private int SampleRate => EngineInfo?.Format.SampleRate ?? 48000;
+    public double RenderedSeconds => Interlocked.Read(ref _renderedFrames) / (double)SampleRate;
 
-    public void Start()
+    internal static long FramesForDuration(int milliseconds, int sampleRate)
+        => Math.Max(1L, ((long)Math.Max(1, milliseconds) * sampleRate + 500) / 1000);
+
+    public void Start() => Start(CancellationToken.None);
+
+    internal void Start(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (IsRunning)
         {
             return;
@@ -106,8 +114,10 @@ public sealed class KeepAliveRenderer : IDisposable
         };
         _thread.Start();
 
-        if (!_startupDone.Wait(TimeSpan.FromSeconds(6)))
+        using var cancellation = cancellationToken.Register(() => _stopRequested = true);
+        if (!_startupDone.Wait(TimeSpan.FromSeconds(6), cancellationToken))
         {
+            _stopRequested = true;
             throw new WasapiException("保活渲染线程启动超时", unchecked((int)0x800705B4));
         }
 
@@ -129,7 +139,7 @@ public sealed class KeepAliveRenderer : IDisposable
     /// <summary>排一个正弦音（会经过设备混音 → 环回 → 手机）。</summary>
     public void EnqueueTone(double frequencyHz, int durationMs, double amplitude = 0.25)
     {
-        var frames = (long)Math.Max(1, durationMs) * 48000 / 1000;
+        var frames = FramesForDuration(durationMs, SampleRate);
         _events.Enqueue(new ToneEvent(Interlocked.Read(ref _renderedFrames), frames, frequencyHz, Math.Clamp(amplitude, 0.0, 1.0)));
     }
 
@@ -140,10 +150,12 @@ public sealed class KeepAliveRenderer : IDisposable
     public void EnqueueClickTrain(int clicks, int intervalMs = 1000, double amplitude = 0.5)
     {
         var startFrame = Interlocked.Read(ref _renderedFrames);
-        var intervalFrames = (long)Math.Max(10, intervalMs) * 48000 / 1000;
+        var rate = SampleRate;
+        var intervalFrames = FramesForDuration(Math.Max(10, intervalMs), rate);
+        var clickFrames = FramesForDuration(2, rate);
         for (var i = 0; i < Math.Max(1, clicks); i++)
         {
-            _events.Enqueue(new ToneEvent(startFrame + (i * intervalFrames), 96, 2000.0, Math.Clamp(amplitude, 0.0, 1.0)));
+            _events.Enqueue(new ToneEvent(startFrame + (i * intervalFrames), clickFrames, 2000.0, Math.Clamp(amplitude, 0.0, 1.0)));
         }
     }
 
@@ -164,6 +176,7 @@ public sealed class KeepAliveRenderer : IDisposable
         {
             enumerator = Com.CreateDeviceEnumerator();
             device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName, msg => _warnings.Enqueue(msg));
+            DeviceId = device.GetId(out var id) == 0 ? id : null;
 
             bool hasClient3;
             try
@@ -187,6 +200,11 @@ public sealed class KeepAliveRenderer : IDisposable
             }
 
             var format = DeviceFormat.FromPointer(mixFormat);
+            if (format.Encoding == SampleEncoding.Unsupported)
+            {
+                throw new WasapiException($"不支持的保活端点格式 {format}", unchecked((int)0x88890008));
+            }
+
             var flags = AudioClientStreamFlags.EventCallback;
             var modeDescription = "IAudioClient 共享模式渲染 (保活)";
             var requestedPeriod = 0u;
@@ -226,8 +244,8 @@ public sealed class KeepAliveRenderer : IDisposable
                 hr = client.Initialize(AudioClientShareMode.Shared, flags, 0, 0, mixFormat, IntPtr.Zero);
                 if (hr != 0)
                 {
-                    var periodHns = defaultPeriod > 0 ? defaultPeriod * 10_000L : 200_000L;
-                    hr = client.Initialize(AudioClientShareMode.Shared, flags, periodHns * 2, 0, mixFormat, IntPtr.Zero);
+                    var duration = AudioClientFlags.FallbackBufferHns(defaultPeriod, format.SampleRate);
+                    hr = client.Initialize(AudioClientShareMode.Shared, flags, duration, 0, mixFormat, IntPtr.Zero);
                 }
 
                 if (hr != 0)
@@ -244,7 +262,7 @@ public sealed class KeepAliveRenderer : IDisposable
                 throw new WasapiException("GetBufferSize 失败", hr);
             }
 
-            audioEvent = new WaitableEvent("EchoLink-KeepAliveRender");
+            audioEvent = new WaitableEvent();
             hr = client.SetEventHandle(audioEvent.Handle);
             if (hr != 0)
             {
@@ -262,6 +280,7 @@ public sealed class KeepAliveRenderer : IDisposable
 
             var maxBytes = (int)bufferFrames * format.BlockAlign;
             _silenceScratch = new byte[maxBytes];
+            _silenceScratch.AsSpan().Fill(SampleConverter.SilenceByte(format));
             _byteScratch = new byte[maxBytes];
             _toneScratch = new float[bufferFrames * 2];
 

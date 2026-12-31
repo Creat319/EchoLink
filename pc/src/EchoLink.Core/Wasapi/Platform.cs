@@ -151,7 +151,8 @@ internal static class Com
         IMMDeviceEnumerator enumerator,
         string? deviceId,
         string? deviceName = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        bool allowDefault = true)
     {
         const int ErrorNotFound = unchecked((int)0x80070490);
 
@@ -164,6 +165,11 @@ internal static class Com
             }
 
             var label = string.IsNullOrWhiteSpace(deviceName) ? "指定的输出设备" : $"输出设备「{deviceName}」";
+
+            if (!allowDefault)
+            {
+                throw new WasapiException($"虚拟麦克风的{label}不可用，请重新选择（不会改用系统扬声器）", hr);
+            }
 
             if (hr == ErrorNotFound)
             {
@@ -187,6 +193,11 @@ internal static class Com
             }
 
             throw new WasapiException($"打开{label}失败", hr);
+        }
+
+        if (!allowDefault)
+        {
+            throw new WasapiException("未选择虚拟麦克风，请先选择虚拟声卡的播放端点", ErrorNotFound);
         }
 
         var hrDef = enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out var defaultDevice);

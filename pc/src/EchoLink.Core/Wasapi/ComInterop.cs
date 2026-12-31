@@ -83,6 +83,12 @@ internal static class AudioClientFlags
 
     public const uint ClsCtxAll = 23;
 
+    // IAudioClient3 给出帧数，IAudioClient.Initialize 要的是 100 ns 单位的时长。
+    // 请求两个引擎周期，向上取整；无法查询周期时保留原先的 40 ms 兜底。
+    internal static long FallbackBufferHns(uint periodFrames, int sampleRate)
+        => periodFrames == 0 || sampleRate <= 0 ? 400_000L
+            : (2L * periodFrames * TimeSpan.TicksPerSecond + sampleRate - 1) / sampleRate;
+
     public static readonly Guid ClsidMmDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
     public static readonly Guid IidIMMDevice = new("D666063F-1587-4E43-81F1-B948E807363F");
     public static readonly Guid IidIMMDeviceEnumerator = new("A95664D2-9614-4F35-A746-DE8DB63617E6");
@@ -146,10 +152,10 @@ internal interface IMMDeviceEnumerator
     int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
 
     [PreserveSig]
-    int RegisterEndpointNotificationCallback(IntPtr client);
+    int RegisterEndpointNotificationCallback(NAudio.CoreAudioApi.Interfaces.IMMNotificationClient client);
 
     [PreserveSig]
-    int UnregisterEndpointNotificationCallback(IntPtr client);
+    int UnregisterEndpointNotificationCallback(NAudio.CoreAudioApi.Interfaces.IMMNotificationClient client);
 }
 
 [ComImport]

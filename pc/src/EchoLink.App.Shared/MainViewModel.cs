@@ -46,6 +46,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private bool _preferSmallPeriod = true;
     private bool _enableKeepAlive = true;
     private bool _autoDiscover = true;
+    private bool _wirelessMode;
     private string _manualTarget = string.Empty;
     private int _audioPort = PacketFormat.DefaultAudioPort;
     private int _reportPort = PacketFormat.DefaultReportPort;
@@ -58,7 +59,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private long _lastVolumeSaveMs;
 
     /// <summary>关闭窗口时收进托盘。</summary>
-    private bool _closeToTray = true;
+        private bool _closeToTray = true;
+
+        // ---------------- 首次启动引导 ----------------
+        private bool _showOnboarding;
+        private int _onboardingStep;
 
     // ---------------- 上行麦克风 ----------------
     private bool _enableMic;
@@ -110,9 +115,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _logText = string.Empty;
     private bool _showCandidates;
 
-    public MainViewModel()
-    {
-        _settings = AppSettings.Load();
+        public MainViewModel()
+        {
+            _settings = AppSettings.Load();
+            _showOnboarding = !_settings.OnboardingDone;
 
         Devices = new ObservableCollection<DeviceItem>();
         Candidates = new ObservableCollection<string>();
@@ -124,13 +130,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RefreshDevicesCommand = new RelayCommand(RefreshDevices);
         RescanCandidatesCommand = new RelayCommand(RescanCandidates);
         ScanLanCommand = new RelayCommand(ScanLan);
+        SelectPhoneCommand = new RelayCommand(SelectPhone);
+        SelectPhoneCommand = new RelayCommand(SelectPhone, p => p is DiscoveredPhone && IsRunning);
         BrowseWavCommand = new RelayCommand(BrowseWav);
         ToggleCandidatesCommand = new RelayCommand(() => ShowCandidates = !ShowCandidates);
         CheckUpdateCommand = new RelayCommand(() => _ = CheckUpdatesAsync());
         InstallVirtualAudioCommand = new RelayCommand(OpenVirtualAudioDownload);
         RescanMicCommand = new RelayCommand(ConfigureMic);
-        OpenDownloadCommand = new RelayCommand(OpenDownloadPage);
-        ViewUpdateCommand = new RelayCommand(ShowUpdateNotes);
+            OpenDownloadCommand = new RelayCommand(OpenDownloadPage);
+            ViewUpdateCommand = new RelayCommand(ShowUpdateNotes);
+            OnboardingInstalledCommand = new RelayCommand(OnboardingInstalled);
+            OnboardingNotInstalledCommand = new RelayCommand(OnboardingNotInstalled);
+            OnboardingBackCommand = new RelayCommand(OnboardingBack);
+            OnboardingDownloadPhoneCommand = new RelayCommand(OpenAndroidDownloadPage);
+            OnboardingFinishCommand = new RelayCommand(FinishOnboarding);
+            OnboardingSkipCommand = new RelayCommand(FinishOnboarding);
 
         ApplySettingsToState();
         RefreshDevices();
@@ -170,7 +184,71 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// 侧边栏「有新版本 · 查看更新内容」命令：有更新内容时请求宿主弹窗展示，
     /// 用户确认后再下载；没有更新内容（旧服务端）时直接打开下载页。
     /// </summary>
-    public RelayCommand ViewUpdateCommand { get; }
+        public RelayCommand ViewUpdateCommand { get; }
+
+        // ---------------- 首次启动引导 ----------------
+
+        public RelayCommand OnboardingInstalledCommand { get; }
+        public RelayCommand OnboardingNotInstalledCommand { get; }
+        public RelayCommand OnboardingBackCommand { get; }
+        public RelayCommand OnboardingDownloadPhoneCommand { get; }
+        public RelayCommand OnboardingFinishCommand { get; }
+        public RelayCommand OnboardingSkipCommand { get; }
+
+        public bool ShowOnboarding
+        {
+            get => _showOnboarding;
+            private set
+            {
+                if (!Set(ref _showOnboarding, value))
+                {
+                    return;
+                }
+
+                OnPropertyChanged(nameof(OnboardingAskVisible));
+                OnPropertyChanged(nameof(OnboardingInstallVisible));
+                OnPropertyChanged(nameof(OnboardingGuideVisible));
+            }
+        }
+
+        public bool OnboardingAskVisible => _showOnboarding && _onboardingStep == 0;
+        public bool OnboardingInstallVisible => _showOnboarding && _onboardingStep == 1;
+        public bool OnboardingGuideVisible => _showOnboarding && _onboardingStep == 2;
+
+        private void SetOnboardingStep(int step)
+        {
+            _onboardingStep = step;
+            OnPropertyChanged(nameof(OnboardingAskVisible));
+            OnPropertyChanged(nameof(OnboardingInstallVisible));
+            OnPropertyChanged(nameof(OnboardingGuideVisible));
+        }
+
+        private void OnboardingInstalled() => SetOnboardingStep(2);
+        private void OnboardingNotInstalled() => SetOnboardingStep(1);
+        private void OnboardingBack() => SetOnboardingStep(0);
+
+        private void FinishOnboarding()
+        {
+            _settings.OnboardingDone = true;
+            SaveSettings();
+            ShowOnboarding = false;
+        }
+
+        private void OpenAndroidDownloadPage()
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(UpdateChecker.AndroidDownloadUrl)
+                {
+                    UseShellExecute = true,
+                });
+                AppendLog("[引导] 已在浏览器打开手机端下载页：" + UpdateChecker.AndroidDownloadUrl);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[引导] 打开手机端下载页失败：" + ex.Message);
+            }
+        }
 
     private const string VirtualAudioDownloadUrl = "https://vb-audio.com/Cable/";
 
@@ -374,6 +452,48 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     /// <summary>扫描局域网里的手机（无线连接用）。</summary>
     public RelayCommand ScanLanCommand { get; }
+
+    public RelayCommand SelectPhoneCommand { get; }
+
+    public ObservableCollection<DiscoveredPhone> FoundPhones { get; } = new();
+
+    public RelayCommand SelectFoundPhoneCommand => SelectPhoneCommand;
+
+    public int TransportModeIndex
+    {
+        get => _wirelessMode ? 1 : 0;
+        set
+        {
+            var wireless = value == 1;
+            if (!Set(ref _wirelessMode, wireless)) return;
+            if (wireless)
+            {
+                _autoDiscover = false;
+                OnPropertyChanged(nameof(AddressModeIndex));
+                OnPropertyChanged(nameof(AutoDiscover));
+                OnPropertyChanged(nameof(ManualMode));
+                LanScanText = "切换 Wi-Fi 后，请点「扫描局域网」并选择手机。确认手机 IP 后再点「启动」。";
+            }
+            _settings.TransportMode = wireless ? "wifi" : "usb";
+            OnPropertyChanged(nameof(TransportModeIndex));
+            OnPropertyChanged(nameof(TransportHint));
+            OnPropertyChanged(nameof(IsWirelessMode));
+            SaveSettings();
+        }
+    }
+
+    public string TransportHint => _wirelessMode
+        ? "Wi-Fi：两端接入同一局域网。延迟与稳定性取决于网络；扫描没找到时可手动填手机 IP。"
+        : "USB 低延迟：连接数据线并开启手机「USB 网络共享」。电脑将通过手机网关自动寻找接收端。";
+
+    private void SelectPhone(object? parameter)
+    {
+        if (parameter is not DiscoveredPhone phone) return;
+        ManualTarget = phone.Address.ToString();
+        AutoDiscover = false;
+        LanScanText = $"已选择 {phone.Name ?? "Android"}（{phone.Address}）。点击「启动」连接。";
+        SaveSettings();
+    }
 
     public RelayCommand BrowseWavCommand { get; }
 
@@ -784,6 +904,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     public bool HasLanScanResult => !string.IsNullOrEmpty(_lanScanText);
+    public bool IsWirelessMode => _wirelessMode;
 
     /// <summary>
     /// 扫一遍局域网：广播探测 → 手机应答 → 拿到 IP 和设备名。
@@ -824,6 +945,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             UiBridge.Current.Post(() =>
             {
                 _lanScanning = false;
+                FoundPhones.Clear();
 
                 if (found.Count == 0)
                 {
@@ -833,6 +955,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                         "手动填手机 IP 一样能用（手机「设置」页里有本机地址）。";
                     return;
                 }
+
+                foreach (var phone in found) FoundPhones.Add(phone);
 
                 LanScanText = "发现 " + string.Join(
                     "、",
@@ -1536,6 +1660,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         AudioPort = _audioPort,
         ReportPort = _reportPort,
         AutoDiscoverTarget = _autoDiscover,
+        WirelessMode = _wirelessMode,
         // 自动发现时不要把输入框里的残留值交给引擎：界面虽然禁用了该框，
         // 旧值仍会被读出来用，曾因此一直往 127.0.0.1 发包、两端却都显示"正常"。
         ManualTargetAddress = _autoDiscover || string.IsNullOrWhiteSpace(_manualTarget)
@@ -1784,6 +1909,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _preferSmallPeriod = _settings.PreferSmallPeriodKeepAlive;
         _enableKeepAlive = _settings.EnableKeepAlive;
         _autoDiscover = _settings.AutoDiscoverTarget;
+        _wirelessMode = string.Equals(_settings.TransportMode, "wifi", StringComparison.OrdinalIgnoreCase);
         _manualTarget = _settings.ManualTargetAddress;
         _audioPort = _settings.AudioPort;
         _reportPort = _settings.ReportPort;
@@ -1812,6 +1938,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(PreferSmallPeriod));
         OnPropertyChanged(nameof(EnableKeepAlive));
         OnPropertyChanged(nameof(AutoDiscover));
+        OnPropertyChanged(nameof(TransportModeIndex));
+        OnPropertyChanged(nameof(TransportHint));
+        OnPropertyChanged(nameof(IsWirelessMode));
         OnPropertyChanged(nameof(ManualMode));
         OnPropertyChanged(nameof(ManualTarget));
         OnPropertyChanged(nameof(AudioPort));
@@ -1830,6 +1959,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _settings.PreferSmallPeriodKeepAlive = _preferSmallPeriod;
         _settings.EnableKeepAlive = _enableKeepAlive;
         _settings.AutoDiscoverTarget = _autoDiscover;
+        _settings.TransportMode = _wirelessMode ? "wifi" : "usb";
         _settings.ManualTargetAddress = _manualTarget;
         _settings.AudioPort = _audioPort;
         _settings.ReportPort = _reportPort;

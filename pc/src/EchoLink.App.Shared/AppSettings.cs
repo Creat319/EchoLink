@@ -32,9 +32,12 @@ public sealed class AppSettings
     public bool EnableKeepAlive { get; set; } = true;
 
     /// <summary>点关闭时收进托盘而不是退出。默认开：这是个长时间挂着的音频工具。</summary>
-    public bool CloseToTray { get; set; } = true;
+        public bool CloseToTray { get; set; } = true;
 
-    /// <summary>主题：system / light / dark。</summary>
+        /// <summary>PC 端首次启动引导是否已看过（含跳过）；老设置里没有这个字段时按 false 处理。</summary>
+        public bool OnboardingDone { get; set; }
+
+        /// <summary>主题：system / light / dark。</summary>
     public string ThemeMode { get; set; } = "system";
 
     /// <summary>窗口材质：auto / none / mica / acrylic。</summary>
@@ -45,6 +48,9 @@ public sealed class AppSettings
 
     // ---------------- 手机地址 ----------------
     public bool AutoDiscoverTarget { get; set; } = true;
+
+    /// <summary>usb / wifi；旧设置默认优先 USB 低延迟。</summary>
+    public string TransportMode { get; set; } = "usb";
 
     public string ManualTargetAddress { get; set; } = string.Empty;
 

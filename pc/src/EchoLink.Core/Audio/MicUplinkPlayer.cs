@@ -158,13 +158,13 @@ public sealed class MicUplinkPlayer : IDisposable, IUplinkSink
         IAudioRenderClient? renderClient = null;
         WaitableEvent? audioEvent = null;
         var mixFormat = IntPtr.Zero;
-        float[] scratch = Array.Empty<float>();
 
         try
         {
             enumerator = Com.CreateDeviceEnumerator();
-            device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName);
-            DeviceName = _deviceName ?? _deviceId ?? "系统默认输出";
+            // 失效的虚拟声卡不能像下行那样回退到扬声器，否则既泄露麦克风声音又可能形成回授。
+            device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName, allowDefault: false);
+            DeviceName = _deviceName ?? _deviceId;
 
             clientRaw = Com.Activate(device, AudioClientFlags.IidIAudioClient);
             client = (IAudioClient)clientRaw;
@@ -215,7 +215,6 @@ public sealed class MicUplinkPlayer : IDisposable, IUplinkSink
             }
 
             renderClient = render;
-            scratch = new float[bufferFrames * format.Channels];
 
             hr = client.Start();
             if (hr != 0)
@@ -276,10 +275,11 @@ public sealed class MicUplinkPlayer : IDisposable, IUplinkSink
                 Com.CoTaskMemFree(mixFormat);
             }
 
+            ReleaseCom(renderClient);
             ReleaseCom(clientRaw);
             ReleaseCom(device);
-            ReleaseCom(enumerator);            Com.CoUninitialize();
-            _ = scratch;
+            ReleaseCom(enumerator);
+            Com.CoUninitialize();
         }
     }
 

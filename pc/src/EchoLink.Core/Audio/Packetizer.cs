@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using EchoLink.Core.Protocol;
 
@@ -11,7 +10,7 @@ public interface IPacketSink
 
 /// <summary>
 /// 把连续的 48 kHz 立体声 float 流切成裸 PCM 包。
-/// 单包结构：[seq:u32][sampleCount:u64][timestamp:u32][PCM]（长度可变），见 docs/protocol.md。
+/// 单包结构：[seq:u32][sampleCount:u64][timestamp:u32][stream:u32][PCM]（长度可变）。
 ///
 /// 包长是**可变的**，最多 <see cref="PacketFormat.FramesPerPacket"/> 帧：
 /// 抓取回调给多少就发多少（S/PDIF 端点是每回调 128 帧 → 每包 2.67 ms）。
@@ -20,7 +19,6 @@ public interface IPacketSink
 /// </summary>
 public sealed class Packetizer
 {
-    private readonly short[] _pending = new short[PacketFormat.FramesPerPacket * PacketFormat.Channels];
     private readonly byte[] _packet = new byte[PacketFormat.PacketBytes];
     private readonly IPacketSink _sink;
     private readonly Func<ulong, uint> _timestampProvider;
@@ -46,6 +44,7 @@ public sealed class Packetizer
     /// <summary>推入交错立体声 float 帧；攒满 <see cref="PacketFormat.FramesPerPacket"/> 就发一个整包。</summary>
     public void Push(ReadOnlySpan<float> stereo, int frames)
     {
+        var payload = MemoryMarshal.Cast<byte, short>(_packet.AsSpan(PacketFormat.PayloadOffset));
         var frame = 0;
         while (frame < frames)
         {
@@ -56,19 +55,13 @@ public sealed class Packetizer
 
             for (var i = 0; i < take * PacketFormat.Channels; i++)
             {
-                var value = stereo[sourceOffset + i];
-                _pending[_pendingSamples + i] = value switch
-                {
-                    > 1f => 32767,
-                    < -1f => -32768,
-                    _ => (short)(value * 32767f),
-                };
+                payload[_pendingSamples + i] = SampleConverter.ToPcm16(stereo[sourceOffset + i]);
             }
 
             _pendingSamples += take * PacketFormat.Channels;
             frame += take;
 
-            if (_pendingSamples == _pending.Length)
+            if (_pendingSamples == payload.Length)
             {
                 Emit(PacketFormat.FramesPerPacket);
             }
@@ -97,9 +90,6 @@ public sealed class Packetizer
         header.WriteTo(_packet);
 
         var payloadBytes = frames * PacketFormat.BytesPerFrame;
-        var pcm = _packet.AsSpan(PacketFormat.PayloadOffset, payloadBytes);
-        MemoryMarshal.Cast<short, byte>(_pending.AsSpan(0, frames * PacketFormat.Channels)).CopyTo(pcm);
-
         _sink.Send(_packet.AsSpan(0, PacketFormat.HeaderBytes + payloadBytes), NextSequence, NextSampleCount);
 
         NextSequence++;

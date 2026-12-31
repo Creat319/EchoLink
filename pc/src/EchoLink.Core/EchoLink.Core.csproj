@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="EchoLink.Core.Tests" />
     <!-- NAudio: 设备枚举、WAV 诊断写出、格式描述 -->
     <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>

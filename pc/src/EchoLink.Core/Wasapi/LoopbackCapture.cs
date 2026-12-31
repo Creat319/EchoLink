@@ -117,6 +117,10 @@ public sealed class LoopbackCapture : IDisposable
     private readonly CaptureEngineMode _mode;
     private readonly ILoopbackSink _sink;
     private readonly ManualResetEventSlim _startupDone = new(false);
+    private DefaultRenderWatcher? _watcher;
+
+    internal Action<DeviceFormat, int>? FormatReady { get; init; }
+    internal bool DefaultOutputChanged => EngineInfo is { } info && _watcher?.NeedsReopen(info.DeviceId) == true;
 
     private Thread? _thread;
     private volatile bool _stopRequested;
@@ -137,8 +141,11 @@ public sealed class LoopbackCapture : IDisposable
 
     public string? FatalError { get; private set; }
 
-    public void Start()
+    public void Start() => Start(CancellationToken.None);
+
+    internal void Start(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (IsRunning)
         {
             return;
@@ -158,8 +165,10 @@ public sealed class LoopbackCapture : IDisposable
         };
         _thread.Start();
 
-        if (!_startupDone.Wait(TimeSpan.FromSeconds(6)))
+        using var cancellation = cancellationToken.Register(() => _stopRequested = true);
+        if (!_startupDone.Wait(TimeSpan.FromSeconds(6), cancellationToken))
         {
+            _stopRequested = true;
             throw new WasapiException("环回抓取线程启动超时", unchecked((int)0x800705B4));
         }
 
@@ -194,6 +203,21 @@ public sealed class LoopbackCapture : IDisposable
         try
         {
             enumerator = Com.CreateDeviceEnumerator();
+            if (string.IsNullOrWhiteSpace(_deviceId))
+            {
+                try
+                {
+                    var watcher = new DefaultRenderWatcher();
+                    var result = enumerator.RegisterEndpointNotificationCallback(watcher);
+                    if (result == 0) _watcher = watcher;
+                    else _sink.OnLoopbackLog($"监听默认输出失败：{AudioClientFlags.FormatHResult(result)}，继续抓取当前设备");
+                }
+                catch (Exception ex)
+                {
+                    _sink.OnLoopbackLog($"监听默认输出失败：{ex.Message}，继续抓取当前设备");
+                }
+            }
+
             device = Com.OpenRenderDevice(enumerator, _deviceId, _deviceName, msg => _sink.OnLoopbackLog(msg));
             var hrDeviceId = device.GetId(out var deviceId);
             if (hrDeviceId != 0)
@@ -283,11 +307,11 @@ public sealed class LoopbackCapture : IDisposable
                     0, 0, mixFormat, IntPtr.Zero);
                 if (hr != 0)
                 {
-                    var periodHns = defaultPeriod > 0 ? defaultPeriod * 10_000L : 200_000L;
+                    var duration = AudioClientFlags.FallbackBufferHns(defaultPeriod, format.SampleRate);
                     hr = client.Initialize(
                         AudioClientShareMode.Shared,
                         AudioClientStreamFlags.EventCallback | AudioClientStreamFlags.Loopback,
-                        periodHns * 2, 0, mixFormat, IntPtr.Zero);
+                        duration, 0, mixFormat, IntPtr.Zero);
                 }
 
                 if (hr != 0)
@@ -305,7 +329,7 @@ public sealed class LoopbackCapture : IDisposable
                 throw new WasapiException("GetBufferSize 失败", hr);
             }
 
-            audioEvent = new WaitableEvent("EchoLink-LoopbackCapture");
+            audioEvent = new WaitableEvent();
             hr = client.SetEventHandle(audioEvent.Handle);
             if (hr != 0)
             {
@@ -321,6 +345,9 @@ public sealed class LoopbackCapture : IDisposable
 
             captureClient = serviceCapture;
 
+            // 启动前在抓取线程准备与本次设备绑定的转换器，避免首包丢失或复用上个设备的历史。
+            if (_stopRequested) return;
+            FormatReady?.Invoke(format, checked((int)bufferFrames));
             hr = client.Start();
             if (hr != 0)
             {
@@ -364,6 +391,13 @@ public sealed class LoopbackCapture : IDisposable
 
             audioEvent?.Dispose();
 
+            if (_watcher is { } watcher && enumerator is not null)
+            {
+                try { enumerator.UnregisterEndpointNotificationCallback(watcher); }
+                catch (COMException) { /* Windows 音频服务退出 */ }
+                _watcher = null;
+            }
+
             if (captureClient is not null)
             {
                 Marshal.ReleaseComObject(captureClient);
@@ -399,10 +433,8 @@ public sealed class LoopbackCapture : IDisposable
 
         while (!_stopRequested)
         {
-            if (!audioEvent.Wait(100))
-            {
-                continue;
-            }
+            // 端点拔出时可能不再触发事件；超时也查询一次，以便发现 DEVICE_INVALIDATED。
+            audioEvent.Wait(100);
 
             var drain = true;
             while (drain && !_stopRequested)
@@ -444,7 +476,7 @@ public sealed class LoopbackCapture : IDisposable
                 var silent = (flags & AudioClientFlags.BufferFlagsSilent) != 0 || data == IntPtr.Zero;
                 if (silent)
                 {
-                    Array.Clear(buffer, 0, byteCount);
+                    buffer.AsSpan(0, byteCount).Fill(SampleConverter.SilenceByte(format));
                 }
                 else
                 {

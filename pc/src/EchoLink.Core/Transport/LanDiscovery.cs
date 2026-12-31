@@ -122,45 +122,63 @@ public static class LanDiscovery
     public static IReadOnlyList<DiscoveredPhone> Discover(
         UdpAudioTransport transport,
         int port,
-        int timeoutMs = 900)
+        int timeoutMs = 900,
+        IReadOnlyList<TargetCandidate>? adapters = null,
+        CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested) return Array.Empty<DiscoveredPhone>();
+        adapters ??= TargetDiscovery.DiscoverCandidates();
         var found = new Dictionary<string, DiscoveredPhone>();
         var nonce = (uint)Random.Shared.Next(1, int.MaxValue);
 
-        void OnReply(IPEndPoint source, string? name)
+        void OnReply(IPEndPoint source, uint replyNonce, string? name)
         {
+            if (replyNonce != nonce || source.Port != port) return;
             var key = source.Address.ToString();
             lock (found)
             {
-                found[key] = new DiscoveredPhone(source.Address, name, "局域网广播");
+                found.TryAdd(key, new DiscoveredPhone(source.Address, name, "局域网"));
             }
         }
 
         transport.DiscoveryReplied += OnReply;
         try
         {
-            var targets = BroadcastTargets(port);
+            // USB 共享或手机热点通常以手机为网关；普通路由器也可能是网关。
+            // 只发发现请求，不向未应答的网关或本机发送 PCM。
+            var targets = adapters.Where(a => a.Gateway != null)
+                .Select(a => new IPEndPoint(a.Gateway!, port))
+                .Concat(BroadcastTargets(port)).Distinct().ToArray();
             // 发两轮：UDP 广播本身不可靠，第一轮经常只是把网卡的 ARP 缓存叫醒
             for (var round = 0; round < 2; round++)
             {
                 foreach (var target in targets)
                 {
+                    if (cancellationToken.IsCancellationRequested) return Array.Empty<DiscoveredPhone>();
                     transport.SendDiscoverProbe(target, nonce);
                 }
 
-                Thread.Sleep(timeoutMs / 2);
+                if (cancellationToken.WaitHandle.WaitOne(timeoutMs / 2)) return Array.Empty<DiscoveredPhone>();
             }
 
-            Thread.Sleep(80);
             lock (found)
             {
-                return found.Values.OrderBy(p => p.Address.ToString()).ToList();
+                return found.Values.OrderBy(p => p.Address.ToString()).ToArray();
             }
         }
         finally
         {
             transport.DiscoveryReplied -= OnReply;
         }
+    }
+
+    // 只在结果唯一或能唯一确定 USB 设备时自动发送。多台手机同时监听时由用户选定。
+    public static DiscoveredPhone? SelectReceiver(
+        IReadOnlyList<DiscoveredPhone> replies, IReadOnlyList<TargetCandidate> adapters)
+    {
+        var usb = replies.Where(phone => adapters.Any(a => a.IsTethered && phone.Address.Equals(a.Gateway))).ToList();
+        if (usb.Count == 1) return usb[0] with { Via = "USB 共享" };
+        return replies.Count == 1 ? replies[0] : null;
     }
 
     private static IEnumerable<NetworkInterface> SafeGetInterfaces()

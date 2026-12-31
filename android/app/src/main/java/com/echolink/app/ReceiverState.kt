@@ -28,6 +28,22 @@ enum class AppearanceMode(val id: String) {
     }
 }
 
+/** 界面材质：纯色（默认）、毛玻璃、液态玻璃。 */
+enum class AppearanceMaterial(val id: String) {
+    SOLID("solid"),
+    FROSTED("frosted"),
+    LIQUID_GLASS("liquid_glass"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): AppearanceMaterial =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: SOLID
+    }
+}
+
+/** 默认主题色：EchoLink 天青。 */
+const val DefaultThemeColorArgb: Long = 0xFF64D2FF
+
 data class ReceiverSettings(
     val port: Int = Protocol.DEFAULT_AUDIO_PORT,
     val requestExclusive: Boolean = true,
@@ -67,6 +83,12 @@ data class ReceiverSettings(
 
     /** 外观模式（跟随系统 / 浅色 / 深色）。 */
     val appearance: AppearanceMode = AppearanceMode.SYSTEM,
+
+    /** 界面材质（纯色 / 毛玻璃 / 液态玻璃）。 */
+    val material: AppearanceMaterial = AppearanceMaterial.SOLID,
+
+    /** 主题种子色（ARGB，0xFFRRGGBB）。 */
+    val themeColor: Long = DefaultThemeColorArgb,
 )
 
 /** UI 唯一的状态源。由 AudioEngineController 覆盖写，Activity 只读。 */

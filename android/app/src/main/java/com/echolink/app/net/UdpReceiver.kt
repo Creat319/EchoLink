@@ -1,6 +1,7 @@
 package com.echolink.app.net
 
 import com.echolink.app.audio.AudioPacketCodec
+import com.echolink.app.audio.AudioPacketHeader
 import com.echolink.app.audio.Protocol
 import java.net.InetSocketAddress
 import java.net.SocketAddress
@@ -10,6 +11,10 @@ import java.nio.ByteOrder
 import java.nio.channels.AsynchronousCloseException
 import java.nio.channels.DatagramChannel
 import kotlin.math.abs
+import kotlin.math.ceil
+
+private const val SNAPSHOT_NS = 100_000_000L
+private const val REPORT_NS = 500_000_000L
 
 /** 收包侧的网络统计快照（不可变，可直接推给 UI）。 */
 data class NetworkSnapshot(
@@ -86,12 +91,26 @@ class UdpReceiver(
     private var running = false
 
     @Volatile
-    var snapshot: NetworkSnapshot = NetworkSnapshot()
-        private set
+    private var published = NetworkSnapshot()
+
+    // receive() 会阻塞，断流期间没有新包来刷新快照；年龄必须在读取时算。
+    val snapshot: NetworkSnapshot get() = snapshotAt(System.nanoTime())
+
+    internal fun snapshotAt(nowNanos: Long): NetworkSnapshot {
+        val current = published
+        if (current.packetsReceived == 0L) return current
+        val age = (nowNanos - lastArrivalNanos).coerceAtLeast(0L)
+        return current.copy(
+            lastArrivalAgeMs = age / 1_000_000L,
+            downlinkPeak = if (age >= SNAPSHOT_NS) 0.0 else current.downlinkPeak,
+            packetsPerSecond = if (age >= 1_000_000_000L) 0.0 else current.packetsPerSecond,
+        )
+    }
 
     private var lastSequence: Int? = null
     private var lastTimestampMicros: Int? = null
-    private var lastArrivalNanos = 0L
+    private var lastJitterArrivalNanos = 0L
+    @Volatile private var lastArrivalNanos = 0L
     private var lastSampleCount: Long = -1
     private var lastFramesInPacket: Long = Protocol.FRAMES_PER_PACKET.toLong()
 
@@ -106,8 +125,7 @@ class UdpReceiver(
     private var jitterMaxUs = 0L
     private var jitterSamples = 0L
 
-    private var reportSeq = 0
-    private var lastReportNanos = 0L
+    private var lastReportNanos: Long? = null
     private var lastRateNanos = 0L
 
     /** 最近一次收到的音量增益（1.0 = 原始）。 */
@@ -116,8 +134,7 @@ class UdpReceiver(
         private set
     private var lastRatePackets = 0L
     private var lastSnapshotNanos = 0L
-    private var lastArrivalNanosGlobal = 0L
-    private var senderAddress: SocketAddress? = null
+    @Volatile private var senderAddress: InetSocketAddress? = null
     private var discontinuityPending = false
 
     /** 下行峰值电平（原始 int16 幅度，0–32768），用于半双工压低。 */
@@ -137,7 +154,7 @@ class UdpReceiver(
      * PC 的地址（下行包源地址 = PC 的 47811）。
      * 上行麦克风要往这里发，所以必须暴露出来。
      */
-    fun serverEndpoint(): InetSocketAddress? = senderAddress as? InetSocketAddress
+    fun serverEndpoint(): InetSocketAddress? = senderAddress
 
     /**
      * 用**接收这个 socket** 发上行数据。
@@ -169,9 +186,14 @@ class UdpReceiver(
         }
 
         val newChannel = DatagramChannel.open()
-        newChannel.setOption(StandardSocketOptions.SO_REUSEADDR, true)
-        newChannel.setOption(StandardSocketOptions.SO_RCVBUF, 1 shl 20)
-        newChannel.bind(InetSocketAddress(port))
+        try {
+            newChannel.setOption(StandardSocketOptions.SO_REUSEADDR, true)
+            newChannel.setOption(StandardSocketOptions.SO_RCVBUF, 1 shl 20)
+            newChannel.bind(InetSocketAddress(port))
+        } catch (e: Exception) {
+            newChannel.close()
+            throw e
+        }
         channel = newChannel
         running = true
 
@@ -199,90 +221,60 @@ class UdpReceiver(
                 continue
             }
 
-            if (source == null) {
-                continue
-            }
-
-            val arrivalNanos = System.nanoTime()
-            val length = buffer.position()
-            bytes += length
-            lastArrivalNanosGlobal = arrivalNanos
-
             if (source is InetSocketAddress) {
-                senderAddress = source
+                acceptDatagram(activeChannel, source, buffer, System.nanoTime())
             }
-
-            // 包长可变（跟随 PC 端抓取粒度）
-            val framesInPacket = Protocol.framesInDatagram(length)
-            if (framesInPacket <= 0) {
-                malformed++
-                publishIfDue(arrivalNanos)
-                continue
-            }
-
-            val header = AudioPacketCodec.readHeader(buffer)
-            if (header == null) {
-                malformed++
-                publishIfDue(arrivalNanos)
-                continue
-            }
-
-            // 局域网发现：PC 广播探测过来，我们单播回一个带设备名的应答。
-            // 这是无线连接下 PC 自动找到手机的唯一途径。
-            if (header.stream == Protocol.STREAM_DISCOVERY) {
-                Protocol.readDiscoverNonce(buffer, length)?.let { nonce ->
-                    replyToDiscovery(activeChannel, source, nonce)
-                }
-                publishIfDue(arrivalNanos)
-                continue
-            }
-
-            // 控制包（PC → 手机音量）：不是音频，不参与丢包/抖动/时间线统计
-            if (header.stream == Protocol.STREAM_CONTROL) {
-                if (Protocol.isControlDatagram(header.stream, length)) {
-                    Protocol.controlGainFrom(buffer)?.let { gain ->
-                        lastGain = gain
-                        onGainCommand(gain)
-                    }
-                } else {
-                    malformed++
-                }
-                maybeSendReport(activeChannel, arrivalNanos)
-                publishIfDue(arrivalNanos)
-                continue
-            }
-
-            packets++
-            trackContinuity(header, framesInPacket)
-            trackJitter(header, arrivalNanos)
-
-            externalFrameConsumer(
-                header.sampleCount,
-                buffer,
-                Protocol.HEADER_BYTES,
-                framesInPacket,
-            )
-
-            // 下行电平（每 8 个采样取一个，热路径上足够且几乎不占 CPU）：
-            // 半双工压低靠它判断"扬声器现在有没有在响"
-            var peak = downlinkPeak
-            var i = 0
-            val samples = framesInPacket * Protocol.CHANNELS
-            while (i < samples) {
-                val value = buffer.getShort(Protocol.HEADER_BYTES + (i * 2)).toInt()
-                val magnitude = kotlin.math.abs(value)
-                if (magnitude > peak) {
-                    peak = magnitude.toDouble()
-                }
-
-                i += 8
-            }
-
-            downlinkPeak = peak
-
-            maybeSendReport(activeChannel, arrivalNanos)
-            publishIfDue(arrivalNanos)
         }
+    }
+
+    /** 仅收包线程调用。发现、控制和无效包不能改变音频端点或保活音频时间线。 */
+    internal fun acceptDatagram(activeChannel: DatagramChannel, source: InetSocketAddress, buffer: ByteBuffer, arrivalNanos: Long) {
+        val length = buffer.position()
+        bytes += length
+        val frames = Protocol.framesInDatagram(length)
+        val header = if (frames > 0) AudioPacketCodec.readHeader(buffer) else null
+        when (header?.stream) {
+            Protocol.STREAM_DISCOVERY -> Protocol.readDiscoverNonce(buffer, length)?.let {
+                replyToDiscovery(activeChannel, source, it)
+            }
+            Protocol.STREAM_CONTROL -> {
+                val gain = if (Protocol.isControlDatagram(header.stream, length)) Protocol.controlGainFrom(buffer) else null
+                if (gain == null) malformed++ else {
+                    lastGain = gain
+                    onGainCommand(gain)
+                }
+            }
+            Protocol.STREAM_DOWNLINK -> if (header.sampleCount >= 0) {
+                val newSource = senderAddress != source
+                if (newSource) {
+                    lastSequence = null
+                    lastSampleCount = -1
+                    lastTimestampMicros = null
+                    discontinuityPending = false
+                }
+                senderAddress = source
+                packets++
+                lastArrivalNanos = arrivalNanos
+                if (trackContinuity(header, frames)) trackJitter(header, arrivalNanos)
+                externalFrameConsumer(header.sampleCount, buffer, Protocol.HEADER_BYTES, frames)
+
+                // 每四帧采左右声道；按 100 ms 窗口发布，而非永久保留峰值。
+                var i = 0
+                var peak = downlinkPeak
+                while (i < frames) {
+                    val offset = Protocol.HEADER_BYTES + i * Protocol.BYTES_PER_FRAME
+                    peak = maxOf(peak, abs(buffer.getShort(offset).toInt()).toDouble(),
+                        abs(buffer.getShort(offset + 2).toInt()).toDouble())
+                    i += 4
+                }
+                downlinkPeak = peak
+                publishIfDue(arrivalNanos, force = newSource)
+                maybeSendReport(activeChannel, arrivalNanos)
+                return
+            } else malformed++
+            else -> malformed++
+        }
+        publishIfDue(arrivalNanos)
     }
 
     /**
@@ -311,15 +303,24 @@ class UdpReceiver(
     var discoveryReplies = 0L
         private set
 
-    private fun trackContinuity(header: com.echolink.app.audio.AudioPacketHeader, framesInPacket: Int) {        val previous = lastSequence
+    private fun trackContinuity(header: AudioPacketHeader, framesInPacket: Int): Boolean {
+        val previous = lastSequence
         if (previous != null) {
             val expected = previous + 1
             val delta = header.sequence - expected
             when {
                 delta == 0 -> Unit
                 delta > 0 && delta < 1000 -> lost += delta
-                delta < 0 && delta > -1000 -> outOfOrder++
-                else -> senderRestarts++
+                delta < 0 && delta > -1000 && header.sampleCount <= lastSampleCount &&
+                    lastSampleCount - header.sampleCount <= Protocol.SAMPLE_RATE / 5 -> {
+                    // 与原生侧 200 ms 的重复包窗口一致；已消费的迟到包不能回退统计基线。
+                    outOfOrder++
+                    return false
+                }
+                else -> {
+                    senderRestarts++
+                    discontinuityPending = true
+                }
             }
         }
 
@@ -335,18 +336,19 @@ class UdpReceiver(
 
         lastSequence = header.sequence
         lastSampleCount = header.sampleCount
+        return true
     }
 
-    private fun trackJitter(header: com.echolink.app.audio.AudioPacketHeader, arrivalNanos: Long) {
+    private fun trackJitter(header: AudioPacketHeader, arrivalNanos: Long) {
         val lastTs = lastTimestampMicros
-        if (lastTs != null && lastArrivalNanos > 0) {
+        if (lastTs != null) {
             // u32 微秒时间戳，做差分先处理回绕
             val captureDeltaUs = (header.timestampMicros - lastTs).toLong().let { raw ->
                 val masked = raw and 0xFFFFFFFFL
                 if (masked > 0x7FFFFFFFL) masked - 0x100000000L else masked
             }
 
-            val arrivalDeltaUs = (arrivalNanos - lastArrivalNanos) / 1000L
+            val arrivalDeltaUs = (arrivalNanos - lastJitterArrivalNanos) / 1000L
             // 时间线不连续（发送端重启/大跳变）时，这一包的抖动没有意义
             if (discontinuityPending) {
                 discontinuityPending = false
@@ -383,7 +385,7 @@ class UdpReceiver(
         }
 
         lastTimestampMicros = header.timestampMicros
-        lastArrivalNanos = arrivalNanos
+        lastJitterArrivalNanos = arrivalNanos
     }
 
     private fun percentileUs(percentile: Double): Long {
@@ -391,7 +393,7 @@ class UdpReceiver(
             return 0
         }
 
-        val target = (jitterSamples * percentile).toLong().coerceAtLeast(1)
+        val target = ceil(jitterSamples * percentile).toLong().coerceAtLeast(1)
         var cumulative = 0L
         for (bucket in jitterHistogram.indices) {
             cumulative += jitterHistogram[bucket]
@@ -403,8 +405,8 @@ class UdpReceiver(
         return jitterMaxUs
     }
 
-    private fun publishIfDue(nowNanos: Long) {
-        if (lastSnapshotNanos != 0L && nowNanos - lastSnapshotNanos < 100_000_000L) {
+    private fun publishIfDue(nowNanos: Long, force: Boolean = false) {
+        if (!force && lastSnapshotNanos != 0L && nowNanos - lastSnapshotNanos < SNAPSHOT_NS) {
             return
         }
 
@@ -414,7 +416,7 @@ class UdpReceiver(
         lastRateNanos = nowNanos
         lastRatePackets = packets
 
-        snapshot = NetworkSnapshot(
+        published = NetworkSnapshot(
             packetsReceived = packets,
             packetsLost = lost,
             packetsOutOfOrder = outOfOrder,
@@ -425,26 +427,25 @@ class UdpReceiver(
             jitterP50Us = percentileUs(0.50),
             jitterP99Us = percentileUs(0.99),
             maxJitterUs = jitterMaxUs,
-            lastArrivalAgeMs = if (lastArrivalNanosGlobal == 0L) Long.MAX_VALUE else (nowNanos - lastArrivalNanosGlobal) / 1_000_000L,
-            senderAddress = (senderAddress as? InetSocketAddress)?.let { "${it.address.hostAddress}:${it.port}" },
+            senderAddress = senderAddress?.let { "${it.address.hostAddress}:${it.port}" },
             senderRestarts = senderRestarts,
             downlinkPeak = (downlinkPeak / 32768.0).coerceIn(0.0, 1.0),
             stallEvents = stallEvents,
             stallMaxMs = stallMaxMs,
             catchUpEvents = catchUpEvents,
         )
+        downlinkPeak = 0.0
     }
 
     private fun maybeSendReport(activeChannel: DatagramChannel, nowNanos: Long) {
         val target = senderAddress ?: return
-        if (lastReportNanos != 0L && nowNanos - lastReportNanos < 500_000_000L) {
-            return
-        }
+        lastReportNanos?.let { if (nowNanos - it < REPORT_NS) return }
+        // 发送失败同样节流，避免网络故障时在实时线程上逐包构造回报。
+        lastReportNanos = nowNanos
 
-        val payload = reportPayload(snapshot)
+        val payload = reportPayload(snapshotAt(nowNanos))
         try {
             activeChannel.send(ByteBuffer.wrap(payload), target)
-            reportSeq++
         } catch (_: Exception) {
             // 回报只是诊断用途，失败无所谓
         }
@@ -458,7 +459,8 @@ class UdpReceiver(
         }
 
         channel = null
-        thread?.join(500)
+        // 控制协程在本线程退出后才可销毁 JNI 引擎。
+        thread?.join()
         thread = null
     }
 }

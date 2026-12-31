@@ -22,7 +22,6 @@ public sealed class UdpAudioTransport : IDisposable
     private long _bytesSent;
     private long _sendErrors;
 
-    private readonly byte[] _controlPacket = new byte[PacketFormat.ControlPacketBytes];
     private uint _controlSequence;
 
     private long _uplinkSeen;
@@ -30,7 +29,6 @@ public sealed class UdpAudioTransport : IDisposable
 
     public UdpAudioTransport(int bindPort = PacketFormat.DefaultReportPort)
     {
-        BindPort = bindPort;
         _socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
 
         try
@@ -42,6 +40,7 @@ public sealed class UdpAudioTransport : IDisposable
         }
 
         _socket.Bind(new IPEndPoint(IPAddress.Any, bindPort));
+        BindPort = ((IPEndPoint)_socket.LocalEndPoint!).Port;
         _socket.ReceiveBufferSize = 128 * 1024;
         _socket.SendBufferSize = 128 * 1024;
 
@@ -77,7 +76,8 @@ public sealed class UdpAudioTransport : IDisposable
     public int BindPort { get; }
 
     /// <summary>当前目标（手机地址:音频端口）。null 表示还没锁定目标。</summary>
-    public IPEndPoint? Remote { get; set; }
+    private volatile IPEndPoint? _remote;
+    public IPEndPoint? Remote { get => _remote; set => _remote = value; }
 
     public long PacketsSent => Interlocked.Read(ref _packetsSent);
 
@@ -97,7 +97,7 @@ public sealed class UdpAudioTransport : IDisposable
     public event Action<PhoneReport, IPEndPoint>? ReportReceived;
 
     /// <summary>收到局域网内手机的发现应答（IP、设备名）。</summary>
-    public event Action<IPEndPoint, string?>? DiscoveryReplied;
+    public event Action<IPEndPoint, uint, string?>? DiscoveryReplied;
 
     private readonly byte[] _discoverProbe = new byte[PacketFormat.DiscoverRequestBytes];
 
@@ -126,7 +126,8 @@ public sealed class UdpAudioTransport : IDisposable
     public IPEndPoint? UplinkSource { get; private set; }
 
     public void Send(ReadOnlySpan<byte> packet)
-    {        var remote = Remote;
+    {
+        var remote = Remote;
         if (remote is null)
         {
             return;
@@ -159,12 +160,13 @@ public sealed class UdpAudioTransport : IDisposable
             return;
         }
 
-        var sequence = unchecked(_controlSequence++);
-        PacketFormat.WriteControl(_controlPacket, sequence, command, value);
+        // 滑条与监控线程可同时发音量命令，不共用可变数据包。
+        Span<byte> packet = stackalloc byte[PacketFormat.ControlPacketBytes];
+        PacketFormat.WriteControl(packet, unchecked(Interlocked.Increment(ref _controlSequence)), command, value);
 
         try
         {
-            _socket.SendTo(_controlPacket, SocketFlags.None, remote);
+            _socket.SendTo(packet, SocketFlags.None, remote);
         }
         catch (SocketException)
         {
@@ -201,19 +203,22 @@ public sealed class UdpAudioTransport : IDisposable
                 // 协议 v3：同一个 socket 上还有上行音频包（stream=1），先按音频包试解析。
                 // 音频包头 20 B，回报包 40 B，两者靠 magic 区分：音频包首字段是 seq，
                 // 而回报包首字段是固定 magic，所以先试回报、再试音频最省。
-                if (PhoneReport.TryParse(_receiveBuffer.AsSpan(0, received), DateTimeOffset.Now, out var report))
+                if (received == PhoneReport.Size && source.Equals(Remote) &&
+                    PhoneReport.TryParse(_receiveBuffer.AsSpan(0, received), DateTimeOffset.Now, out var report) &&
+                    report.Type == PhoneReport.TypeStatus)
                 {
                     ReportReceived?.Invoke(report, source);
                     continue;
                 }
 
                 // 局域网发现应答：手机收到广播探测后单播回来
-                if (PacketFormat.TryReadDiscoverReply(_receiveBuffer.AsSpan(0, received), out _, out var deviceName))
+                if (PacketFormat.TryReadDiscoverReply(_receiveBuffer.AsSpan(0, received), out var nonce, out var deviceName))
                 {
-                    DiscoveryReplied?.Invoke(source, deviceName);
+                    DiscoveryReplied?.Invoke(source, nonce, deviceName);
                     continue;
                 }
 
+                if (!source.Equals(Remote)) continue;
                 var sink = UplinkSink;
 
                 // 从这往下都是"非回报包"，计入 seen，便于区分"没到"与"到了不认"

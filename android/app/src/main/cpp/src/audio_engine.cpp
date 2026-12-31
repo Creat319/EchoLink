@@ -83,6 +83,7 @@ int32_t AudioEngine::start(int32_t sampleRate, bool exclusive, bool mediaUsage) 
         _ring.clear();
         _timelineStarted = false;
         _expectedRef = 0;
+        _requestedReadPos.store(-1);
     }
 
     _readPos = 1.0;
@@ -113,10 +114,17 @@ int32_t AudioEngine::reopen() {
         _ring.clear();
         _timelineStarted = false;
         _expectedRef = 0;
+        _requestedReadPos.store(-1);
     }
 
     _readPos = 1.0;
     _fadeInRemaining = 0;
+    _dropActive = false;
+    _firstCallbackNanos = 0;
+    _lastCallbackNanos.store(0);
+    _schedGapMaxNs.store(0);
+    _waterMinSinceRead.store(INT64_MAX);
+    _latencyUsec.store(0);
     _beepPhase = 0.0f;
     _prefillPending.store(true, std::memory_order_relaxed);
     _prefillFrames.store(0, std::memory_order_relaxed);
@@ -126,7 +134,9 @@ int32_t AudioEngine::reopen() {
 
 void AudioEngine::resetRing() {
     std::lock_guard<std::mutex> producerLock(_producerMutex);
-    _ring.clear();
+    // 运行中不能清空正在被消费的槽位或回退绝对帧号。
+    _requestedReadPos.store(static_cast<int64_t>(_ring.writeFrame()), std::memory_order_release);
+    _prefillPending.store(true, std::memory_order_release);
     _timelineStarted = false;
     _expectedRef = 0;
     _silenceFilled.store(0);
@@ -140,8 +150,7 @@ void AudioEngine::setResampleRatio(double ratio) {
 }
 
 void AudioEngine::playBeep() {
-    _beepPhase = 0.0f;
-    _beepFramesRemaining.store(kBeepFrames, std::memory_order_relaxed);
+    _beepRequested.store(true, std::memory_order_release);
 }
 
 int32_t AudioEngine::setBufferSizeInBursts(int32_t bursts) {
@@ -162,7 +171,7 @@ int32_t AudioEngine::setBufferSizeInBursts(int32_t bursts) {
     }
 
     if (desired <= _stream->getBufferSizeInFrames()) {
-        return 0;  // 不需要改（独占模式下往往也改不动）
+        return _stream->getBufferSizeInFrames();  // 已满足或已到容量上限，返回真实值
     }
 
     const oboe::ResultWithValue<int32_t> result = _stream->setBufferSizeInFrames(desired);
@@ -430,8 +439,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* /*stream*/
     // 闭环控制量：回调入口处的水位最小值。
     // PC 端成批投递时水位是锯齿，控制最小值才有物理意义（平均值会高估约半个批次）。
     {
-        const int64_t water = static_cast<int64_t>(_ring.writeFrame()) -
-                              static_cast<int64_t>(std::floor(_readPos));
+        const int64_t water = std::max<int64_t>(0, static_cast<int64_t>(_ring.writeFrame()) -
+                              static_cast<int64_t>(std::floor(_readPos)));
         int64_t current = _waterMinSinceRead.load(std::memory_order_relaxed);
         while (water < current &&
                !_waterMinSinceRead.compare_exchange_weak(current, water, std::memory_order_relaxed)) {
@@ -459,21 +468,22 @@ void AudioEngine::onErrorBeforeClose(oboe::AudioStream* /*stream*/, oboe::Result
 }
 
 int32_t AudioEngine::readFrames(int16_t* out, int32_t frames) {
-    const double step = _baseStep.load(std::memory_order_relaxed) * _ratio.load(std::memory_order_relaxed);
-    const uint64_t writeHead = _ring.writeFrame();
+    const double baseStep = _baseStep.load(std::memory_order_relaxed);
+    const double step = baseStep * _ratio.load(std::memory_order_relaxed);
     const int32_t target = _targetWaterFrames.load(std::memory_order_relaxed);
 
     // 生产者请求的重定位（断流重建 / 缓冲溢出）
-    const int64_t requested = _requestedReadPos.exchange(-1, std::memory_order_relaxed);
+    const int64_t requested = _requestedReadPos.exchange(-1, std::memory_order_acquire);
+    const uint64_t writeHead = _ring.writeFrame();
     if (requested >= 0) {
-        _readPos = static_cast<double>(requested);
-        if (_readPos < 1.0) _readPos = 1.0;
+        _readPos = std::max(_readPos, static_cast<double>(requested));
         _fadeInRemaining = kFadeFrames;
+        _dropActive = false;
     }
 
-    if (_readPos > static_cast<double>(writeHead)) {
-        _readPos = static_cast<double>(writeHead);
-    }
+    _readPos = StereoRing::interpolationStart(_readPos, writeHead);
+    // 回调和 burst 是设备时钟；环形缓冲和目标水位是 48 kHz 源时钟。
+    const int32_t burstFrames = static_cast<int32_t>(std::ceil(_framesPerBurst.load(std::memory_order_relaxed) * baseStep));
 
     // ---- 启动垫水位 ----
     // 消费端如果从第 0 帧就开始读，水位会收敛到“刚好够一次回调”的临界点，而不是目标水位：
@@ -482,18 +492,17 @@ int32_t AudioEngine::readFrames(int16_t* out, int32_t frames) {
     // 所以垫水位要多垫“一个发包批次”，让锯齿的低谷刚好落在 target 上。
     if (_prefillPending.load(std::memory_order_relaxed)) {
         const int32_t minTarget = target > 0 ? target : 960;
-        const int32_t batch = _framesPerBurst.load(std::memory_order_relaxed) * 2;  // 一个批次 ≈ 2 burst
-        const int32_t need = minTarget + (batch > 0 ? batch : 480);
+        const int32_t need = StereoRing::prefillThreshold(
+            minTarget, burstFrames, static_cast<int32_t>(std::ceil(frames * step)));
         const int64_t level = static_cast<int64_t>(writeHead) - static_cast<int64_t>(_readPos);
-        if (level < static_cast<int64_t>(need) + frames + 2) {
+        if (level < need) {
             std::memset(out, 0, static_cast<size_t>(frames) * 2 * sizeof(int16_t));
             _prefillFrames.fetch_add(static_cast<uint64_t>(frames), std::memory_order_relaxed);
-            _ring.publishReadFrame(static_cast<uint64_t>(std::max(0.0, std::floor(_readPos))));
+            _ring.publishReadFrame(std::min(writeHead, static_cast<uint64_t>(_readPos)));
             return 0;  // 垫水位期间的静音不计入欠载
         }
 
         _prefillPending.store(false, std::memory_order_relaxed);
-        LOGI("prefill done: water=%lld frames (min target %d)", static_cast<long long>(level), minTarget);
     }
 
     // 积压保护：超过阈值才丢帧，带迟滞（回落到释放线以内才解除），丢完做 2.5 ms 淡入。
@@ -509,12 +518,9 @@ int32_t AudioEngine::readFrames(int16_t* out, int32_t frames) {
     // 峰值不再越过原阈值，电流声就消失了 —— 但那是靠加延迟换来的，
     // 自动模式下目标由闭环决定，压不住锯齿，于是问题复现。
     //
-    // 现在按「至少两个发包批次」给余量：正常锯齿永远不会触发丢帧，
-    // 只有真正的积压（网络重排、长停顿后一次性涌入）才会丢。
+    // 现在按「至少 1.5 个发包批次」给余量，避免正常锯齿触发丢帧。
     if (target > 0) {
-        const int32_t burst = _framesPerBurst.load(std::memory_order_relaxed) > 0
-                                  ? _framesPerBurst.load(std::memory_order_relaxed)
-                                  : 240;
+        const int32_t burst = burstFrames > 0 ? burstFrames : 240;
         const double level = static_cast<double>(writeHead) - _readPos;
         // 锯齿峰值恰好是 target + 一个批次（10 ms），所以余量取 1.5 个批次（15 ms）
         // 留 5 ms 给到达抖动；释放线取 0.75 个批次（7.5 ms），迟滞仍然足够。
@@ -605,12 +611,16 @@ int32_t AudioEngine::readFrames(int16_t* out, int32_t frames) {
     }
 
     _readPos = pos;
-    _ring.publishReadFrame(static_cast<uint64_t>(std::max(0.0, std::floor(pos))));
+    _ring.publishReadFrame(std::min(writeHead, static_cast<uint64_t>(pos)));
     return produced;
 }
 
 void AudioEngine::mixBeep(int16_t* out, int32_t frames) {
-    const int32_t remaining = _beepFramesRemaining.load(std::memory_order_relaxed);
+    if (_beepRequested.exchange(false, std::memory_order_acquire)) {
+        _beepPhase = 0.0f;
+        _beepFramesRemaining = kBeepFrames;
+    }
+    const int32_t remaining = _beepFramesRemaining;
     if (remaining <= 0) {
         return;
     }
@@ -643,7 +653,7 @@ void AudioEngine::mixBeep(int16_t* out, int32_t frames) {
         out[i * 2 + 1] = clamp16(static_cast<float>(right));
     }
 
-    _beepFramesRemaining.store(remaining - take, std::memory_order_relaxed);
+    _beepFramesRemaining = remaining - take;
 }
 
 void AudioEngine::pushFrames(int64_t refFrameIndex, const int16_t* pcm, int32_t frames) {
@@ -660,9 +670,11 @@ void AudioEngine::pushFrames(int64_t refFrameIndex, const int16_t* pcm, int32_t 
 
     const uint64_t ref = static_cast<uint64_t>(refFrameIndex);
 
+    int32_t fadeIn = 0;
     if (ref > _expectedRef) {
         const uint64_t gap = ref - _expectedRef;
-        if (gap > kMaxGapFrames) {
+        // 静音也是写入，必须在碰任何槽位之前检查整个缺口和本包的空间。
+        if (gap > kMaxGapFrames || !_ring.canAppend(gap + static_cast<uint64_t>(frames))) {
             // 断流太久：不补几秒钟静音（那会把水位顶爆），直接重建时间线，
             // 并重新垫水位——否则重建后又回到“刚好不欠载”的临界状态。
             _resyncEvents.fetch_add(1, std::memory_order_relaxed);
@@ -677,7 +689,7 @@ void AudioEngine::pushFrames(int64_t refFrameIndex, const int16_t* pcm, int32_t 
 
             _ring.writeSilence(static_cast<int32_t>(gap));
             _silenceFilled.fetch_add(gap, std::memory_order_relaxed);
-            _pendingFadeIn = kGapFadeFrames;
+            fadeIn = kGapFadeFrames;
         }
 
         _expectedRef = ref;
@@ -695,8 +707,7 @@ void AudioEngine::pushFrames(int64_t refFrameIndex, const int16_t* pcm, int32_t 
         }
 
         _resyncEvents.fetch_add(1, std::memory_order_relaxed);
-        _ring.clear();
-        _requestedReadPos.store(0, std::memory_order_release);
+        _requestedReadPos.store(static_cast<int64_t>(_ring.writeFrame()), std::memory_order_release);
         _prefillPending.store(true, std::memory_order_release);
         _expectedRef = ref;
     }
@@ -708,24 +719,17 @@ void AudioEngine::pushFrames(int64_t refFrameIndex, const int16_t* pcm, int32_t 
     }
 
     const uint64_t writeHead = _ring.writeFrame();
-    const uint64_t readHead = _ring.readFrame();
-    if ((writeHead - readHead) + static_cast<uint64_t>(count) + 1024 > StereoRing::kCapacityFrames) {
+    if (!_ring.canAppend(static_cast<uint64_t>(count))) {
         // 缓冲写满：丢掉这一包，并让读端跳到目标水位，下一包就能写进来
         _overflowDrops.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
         const int32_t target = _targetWaterFrames.load(std::memory_order_relaxed);
-        _requestedReadPos.store(static_cast<int64_t>(writeHead) - target, std::memory_order_release);
+        int64_t none = -1;
+        _requestedReadPos.compare_exchange_strong(none, static_cast<int64_t>(writeHead) - target,
+                                                 std::memory_order_release, std::memory_order_relaxed);
         return;
     }
 
-    const uint64_t packetStart = _ring.writeFrame();
-    _ring.writeInterleaved(pcm + offset * 2, count);
-
-    // 补过静音之后，新数据的开头也要淡入，否则从静音切回音频会有咔哒声
-    if (_pendingFadeIn > 0 && count > 0) {
-        const int32_t fade = _pendingFadeIn < count ? _pendingFadeIn : count;
-        _ring.fadeRange(packetStart, fade, 0.0f, 1.0f);
-        _pendingFadeIn = 0;
-    }
+    _ring.writeInterleaved(pcm + offset * 2, count, fadeIn);
 
     _expectedRef += static_cast<uint64_t>(count);
 }

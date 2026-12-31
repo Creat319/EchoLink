@@ -13,6 +13,14 @@ public sealed partial class MainWindow : Window
 {
     private readonly MainViewModel _viewModel;
 
+    private void OnSelectPhoneClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: { } phone })
+        {
+            _viewModel.SelectPhoneCommand.Execute(phone);
+        }
+    }
+
     public MainWindow()
     {
         InitializeComponent();

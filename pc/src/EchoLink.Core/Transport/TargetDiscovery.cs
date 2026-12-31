@@ -12,10 +12,11 @@ public sealed record TargetCandidate(
     int Score,
     string Reason)
 {
-    public bool IsUsable => Gateway is not null || LocalAddress is not null;
+    public bool IsUsable => Gateway is not null;
+    public bool IsTethered => TargetDiscovery.IsTethered(AdapterName, Description);
 
     public override string ToString()
-        => $"{AdapterName} ({Description}) → {Gateway?.ToString() ?? LocalAddress?.ToString() ?? "-"} [{Reason}]";
+        => $"{AdapterName} · {LocalAddress} → {Gateway?.ToString() ?? "无网关"} [{Reason}]";
 }
 
 /// <summary>
@@ -29,7 +30,7 @@ public static class TargetDiscovery
 {
     private static readonly string[] TetherHints =
     {
-        "rndis", "ndis", "ncm", "usb ethernet", "usb-ethernet", "gadget", "tether", "android",
+        "rndis", "ncm", "gadget", "tether", "android",
         "remote ndis", "mobile device", "手机",
     };
 
@@ -100,7 +101,7 @@ public static class TargetDiscovery
             }
         }
 
-        var tethered = TetherHints.Any(hint => haystack.Contains(hint, StringComparison.Ordinal));
+        var tethered = IsTethered(name, description);
         var score = 0;
         var reasons = new List<string>(3);
 
@@ -140,6 +141,10 @@ public static class TargetDiscovery
 
         return (score, string.Join(" + ", reasons));
     }
+
+    internal static bool IsTethered(string name, string description) => TetherHints.Any(hint =>
+        name.Contains(hint, StringComparison.OrdinalIgnoreCase) ||
+        description.Contains(hint, StringComparison.OrdinalIgnoreCase));
 
     private static IEnumerable<NetworkInterface> SafeGetInterfaces()
     {

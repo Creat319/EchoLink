@@ -154,9 +154,6 @@ private:
     // 丢帧迟滞状态（只有回调线程读写）
     bool _dropActive = false;
 
-    // 补静音后需要淡入的帧数（只有写端读写，持 _producerMutex）
-    int32_t _pendingFadeIn = 0;
-
     // 统计（多线程读写，全用 atomic）
     std::atomic<int32_t> _targetWaterFrames{1440};  // 30 ms @48k
     std::atomic<double> _ratio{1.0};
@@ -176,7 +173,8 @@ private:
     std::atomic<int32_t> _lastErrorCode{0};
     std::atomic<int64_t> _lastCallbackNanos{0};
     std::atomic<int64_t> _maxCallbackGapNanos{0};
-    std::atomic<int32_t> _beepFramesRemaining{0};
+    std::atomic<bool> _beepRequested{false};
+    int32_t _beepFramesRemaining = 0;  // 与相位一样，仅数据回调修改
     std::atomic<int32_t> _started{0};
 
     // 实际流参数（开流后一次性写入，读侧只读）

@@ -23,6 +23,8 @@ class SettingsStore(context: Context) {
             micAgc = prefs.getBoolean(KEY_MIC_AGC, false),
             language = AppLanguage.fromTag(prefs.getString(KEY_LANGUAGE, null)),
             appearance = AppearanceMode.fromId(prefs.getString(KEY_APPEARANCE, null)),
+            material = AppearanceMaterial.fromId(prefs.getString(KEY_MATERIAL, null)),
+            themeColor = prefs.getLong(KEY_THEME_COLOR, DefaultThemeColorArgb),
         )
 
     fun save(settings: ReceiverSettings) {
@@ -40,11 +42,13 @@ class SettingsStore(context: Context) {
                 .putBoolean(KEY_MIC_AGC, settings.micAgc)
                 .putString(KEY_LANGUAGE, settings.language.tag)
                 .putString(KEY_APPEARANCE, settings.appearance.id)
+                .putString(KEY_MATERIAL, settings.material.id)
+                .putLong(KEY_THEME_COLOR, settings.themeColor)
                 .apply()
     }
 
-    /** 引导是否已经走完（含主动跳过）。false 时启动直接进引导。 */
-    fun onboardingDone(): Boolean = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
+        /** 新版精简引导是否已经走完（含主动跳过）。旧版标记不复用，升级后的老用户也会看到一次。 */
+        fun onboardingDone(): Boolean = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
 
     fun markOnboardingDone() {
         prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
@@ -75,7 +79,9 @@ class SettingsStore(context: Context) {
             const val KEY_MIC_AGC = "mic_agc"
             const val KEY_LANGUAGE = "language"
             const val KEY_APPEARANCE = "appearance"
-            const val KEY_ONBOARDING_DONE = "onboarding_done"
+            const val KEY_MATERIAL = "material"
+            const val KEY_THEME_COLOR = "theme_color"
+            const val KEY_ONBOARDING_DONE = "onboarding_v2_done"
         const val KEY_SKIPPED_UPDATE = "skipped_update_version"
     }
 }

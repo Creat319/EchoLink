@@ -1,6 +1,7 @@
 package com.echolink.app.audio
 
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -129,7 +130,7 @@ class LatencyController(
             return 0.0
         }
 
-        val target = (jitterSamples * percentile).toInt().coerceAtLeast(1)
+        val target = ceil(jitterSamples * percentile).toInt().coerceAtLeast(1)
         var cumulative = 0
         for (bucket in histogram.indices) {
             cumulative += histogram[bucket]
@@ -142,9 +143,9 @@ class LatencyController(
     }
 
     /** 由 burst 与余量推出的物理基线目标。 */
-    fun physicalTargetMs(framesPerBurst: Int): Double {
+    fun physicalTargetMs(framesPerBurst: Int, outputRate: Int = sampleRate): Double {
         val burstMs = if (framesPerBurst > 0) {
-            framesPerBurst * 1000.0 / sampleRate
+            framesPerBurst * 1000.0 / (if (outputRate > 0) outputRate else sampleRate)
         } else {
             Protocol.PACKET_INTERVAL_MS.toDouble()
         }
@@ -173,13 +174,18 @@ class LatencyController(
         nowMs: Long,
         fixedTargetMs: Double? = null,
         capacityWaterMs: Double = Double.MAX_VALUE,
+        outputRate: Int = sampleRate,
     ): Decision {
         val p99 = percentileUs(0.99) / 1000.0
         val p50 = percentileUs(0.50) / 1000.0
-        val baseline = fixedTargetMs?.coerceIn(minWaterMs, maxWaterMs) ?: physicalTargetMs(framesPerBurst)
+        val baseline = fixedTargetMs?.coerceIn(minWaterMs, maxWaterMs) ?: physicalTargetMs(framesPerBurst, outputRate)
 
         var grewByUnderrun = false
-        if (underrunDelta > 0 && fixedTargetMs == null) {
+        if (fixedTargetMs != null) {
+            // 从自动切换到手动，之前因欠载抬升的量不能叠加到用户设定值。
+            ratchetMs = 0.0
+            holdUntilMs = 0L
+        } else if (underrunDelta > 0) {
             // 缺口按"当前目标 − 观测最小值"估，夹在 [1, cap]
             val shortfall = (targetMs - waterMinMs).coerceIn(1.0, ratchetCapMs)
             val bumped = min(ratchetCapMs, ratchetMs + shortfall + 2.0)
@@ -192,7 +198,7 @@ class LatencyController(
         }
 
         // 衰减：仅在没有欠载、且保持期已过时进行
-        val elapsedMs = if (lastUpdateMs > 0) (nowMs - lastUpdateMs).coerceAtLeast(0) else 0L
+        val elapsedMs = if (lastUpdateMs > 0) (nowMs - max(lastUpdateMs, holdUntilMs)).coerceAtLeast(0) else 0L
         lastUpdateMs = nowMs
         if (underrunDelta == 0L && ratchetMs > 0.0 && nowMs > holdUntilMs) {
             ratchetMs = max(0.0, ratchetMs - ratchetDecayMsPerSecond * (elapsedMs / 1000.0))

@@ -35,6 +35,8 @@ public sealed class DeviceFormat
     public int BlockAlign { get; private init; }
     public uint ChannelMask { get; private init; }
     public SampleEncoding Encoding { get; private init; }
+    internal int ValidBits { get; private init; }
+    internal (float Left, float Right)[] Downmix { get; private init; } = [];
 
     public bool IsStereo => Channels == 2;
     public bool Is48k => SampleRate == 48000;
@@ -52,6 +54,7 @@ public sealed class DeviceFormat
         var sampleRate = Marshal.ReadInt32(waveFormat, 4);
         var blockAlign = (ushort)Marshal.ReadInt16(waveFormat, 12);
         var bits = (ushort)Marshal.ReadInt16(waveFormat, 14);
+        var validBits = bits;
 
         var encoding = SampleEncoding.Unsupported;
         var channelMask = 0u;
@@ -78,6 +81,7 @@ public sealed class DeviceFormat
                 var cbSize = (ushort)Marshal.ReadInt16(waveFormat, 16);
                 if (cbSize >= 22)
                 {
+                    validBits = (ushort)Marshal.ReadInt16(waveFormat, 18);
                     channelMask = (uint)Marshal.ReadInt32(waveFormat, 20);
                     var guid = new byte[16];
                     Marshal.Copy(waveFormat + 24, guid, 0, 16);
@@ -107,9 +111,15 @@ public sealed class DeviceFormat
             }
         }
 
-        if (blockAlign <= 0 && channels > 0 && bits > 0)
+        // PCM/IEEE_FLOAT 的 nBlockAlign 是整帧容器字节数；不按有效位数推算步长。
+        if (blockAlign == 0 && channels > 0 && bits > 0)
         {
             blockAlign = (ushort)(channels * ((bits + 7) / 8));
+        }
+
+        if (channels == 0 || sampleRate <= 0 || blockAlign != channels * (bits / 8) || validBits > bits)
+        {
+            encoding = SampleEncoding.Unsupported;
         }
 
         return new DeviceFormat
@@ -121,6 +131,9 @@ public sealed class DeviceFormat
             BlockAlign = blockAlign,
             ChannelMask = channelMask,
             Encoding = encoding,
+            ValidBits = validBits == 0 ? bits : validBits,
+            Downmix = channels > 2 && encoding != SampleEncoding.Unsupported
+                ? SampleConverter.BuildDownmix(channels, channelMask) : [],
         };
     }
 
